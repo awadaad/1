@@ -3119,19 +3119,25 @@
         "observed_hold_max": 12,
         "cut_density": 0.02778,
         "palette": "violet",
-        "format": "landscape"
+        "format": "landscape",
+        "ai": {"content":"Classic cars driving on city streets","sample_times":[1.25,6,10.5,114.65,119.4,123.9,228.05,232.8,237.3]}
       },
       "origin": {
         "measured_on": "2026-12-25",
-        "model": null,
+        "model": "qwen3-vl:4b-instruct",
         "validation_run": 51728394314,
         "source_commit": "93d91f1542e44298d590013483ea82185b774c3f", "source_commit_note": "public Git commit; pragma: allowlist secret",
-        "scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
-        "observation_run": null,
-        "observation_commit": null,
+        "scope": "Original numeric measurements unchanged; title-blind sampled still content observation only; no temporal technique, audio, identity, quality or popularity inference",
+        "observation_run": 51737159159,
+        "observation_commit": "c4da734ad6021a8734d7867f0c8663cf8477829d", "observation_commit_note": "public Git commit; pragma: allowlist secret",
         "source_edition": "https://upload.wikimedia.org/wikipedia/commons/b/ba/Lowrider_film_Giveitup_51_japan.webm",
         "source_sha1": "78d3c97f143ee108af34bbb00a302d73c31aa5a7", "source_sha256": "910a6e34bcf183e0d520b9ffd59c92da2269d7cc4b6a95cc36c1c012a4ca9fe4", "source_hash_note": "public source digests; pragma: allowlist secret",
-        "assessment": "Creator explicitly credits edit/camera/producer, Commons human review 2017-11-24; visual-only edition."
+        "assessment": "Creator explicitly credits edit/camera/producer, Commons human review 2017-11-24; visual-only edition.",
+        "numeric_scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159939370144,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
       }
     },
     {
@@ -3179,19 +3185,25 @@
         "observed_hold_max": 6.9,
         "cut_density": 0.16667,
         "palette": "mono",
-        "format": "landscape"
+        "format": "landscape",
+        "ai": {"content":"FitnessScape Power Rack Training with exercise labels","sample_times":[1.25,6,10.5,107.4,112.15,116.65,213.55,218.3,222.8]}
       },
       "origin": {
         "measured_on": "2026-12-25",
-        "model": null,
+        "model": "qwen3-vl:4b-instruct",
         "validation_run": 51728394314,
         "source_commit": "93d91f1542e44298d590013483ea82185b774c3f", "source_commit_note": "public Git commit; pragma: allowlist secret",
-        "scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
-        "observation_run": null,
-        "observation_commit": null,
+        "scope": "Original numeric measurements unchanged; title-blind sampled still content observation only; no temporal technique, audio, identity, quality or popularity inference",
+        "observation_run": 51737159159,
+        "observation_commit": "c4da734ad6021a8734d7867f0c8663cf8477829d", "observation_commit_note": "public Git commit; pragma: allowlist secret",
         "source_edition": "https://upload.wikimedia.org/wikipedia/commons/5/52/Using_a_Power_Rack_in_bodybuilding%2C_powerlifting%2C_strength_training%2C_resistance_exercise.webm",
         "source_sha1": "f7048a247c1f50109f8d47778ed6e0ab642edb54", "source_sha256": "b755b675a30ca04d12ba7190ea552aedd55b1cf8515f02eb692557d060da24c2", "source_hash_note": "public source digests; pragma: allowlist secret",
-        "assessment": "Product presentation, not viral hype edit; review 2024-09-08; no endorsement inferred."
+        "assessment": "Product presentation, not viral hype edit; review 2024-09-08; no endorsement inferred.",
+        "numeric_scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159939370144,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
       }
     },
     {
@@ -3240,19 +3252,25 @@
         "observed_hold_max": 12,
         "cut_density": 0.05556,
         "palette": "gold",
-        "format": "landscape"
+        "format": "landscape",
+        "ai": {"content":"Zurkhaneh, Tehran IRAN","sample_times":[1.25,6,10.5,82.25,87,91.5,163.25,168,172.5]}
       },
       "origin": {
         "measured_on": "2026-12-25",
-        "model": null,
+        "model": "qwen3-vl:4b-instruct",
         "validation_run": 51728394314,
         "source_commit": "93d91f1542e44298d590013483ea82185b774c3f", "source_commit_note": "public Git commit; pragma: allowlist secret",
-        "scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
-        "observation_run": null,
-        "observation_commit": null,
+        "scope": "Original numeric measurements unchanged; title-blind sampled still content observation only; no temporal technique, audio, identity, quality or popularity inference",
+        "observation_run": 51737159159,
+        "observation_commit": "c4da734ad6021a8734d7867f0c8663cf8477829d", "observation_commit_note": "public Git commit; pragma: allowlist secret",
         "source_edition": "https://upload.wikimedia.org/wikipedia/commons/e/e8/POWER_Workout_%E2%80%A2_Zurkhaneh_Ritual_%E2%80%A2_Tehran_%E2%80%A2_IRAN_%D8%B2%D9%88%D8%B1_%D8%AE%D8%A7%D9%86%D9%87.webm",
         "source_sha1": "81d846e53e9409688cbdbe0ac1b6e112bb3e5ac3", "source_sha256": "64ae48e1bb9ab7e727ab236106a2bdedc341c3788bbeae89c4c85e47c24f8992", "source_hash_note": "public source digests; pragma: allowlist secret",
-        "assessment": "Original short documentary, Vimeo license reviewed 2019-12-09; not modern gym hype; exact visual-only edition."
+        "assessment": "Original short documentary, Vimeo license reviewed 2019-12-09; not modern gym hype; exact visual-only edition.",
+        "numeric_scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159939370144,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
       }
     },
     {
@@ -3299,19 +3317,25 @@
         "observed_hold_max": 12,
         "cut_density": 0.05556,
         "palette": "gold",
-        "format": "landscape"
+        "format": "landscape",
+        "ai": {"content":"Vietnam Style Innovator Contest 2015","sample_times":[1.25,6,10.5,62.983,67.733,72.233,124.716,129.466,133.966]}
       },
       "origin": {
         "measured_on": "2026-12-25",
-        "model": null,
+        "model": "qwen3-vl:4b-instruct",
         "validation_run": 51728394314,
         "source_commit": "93d91f1542e44298d590013483ea82185b774c3f", "source_commit_note": "public Git commit; pragma: allowlist secret",
-        "scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
-        "observation_run": null,
-        "observation_commit": null,
+        "scope": "Original numeric measurements unchanged; title-blind sampled still content observation only; no temporal technique, audio, identity, quality or popularity inference",
+        "observation_run": 51737159159,
+        "observation_commit": "c4da734ad6021a8734d7867f0c8663cf8477829d", "observation_commit_note": "public Git commit; pragma: allowlist secret",
         "source_edition": "https://upload.wikimedia.org/wikipedia/commons/d/d4/FASHION_STREET_STYLE_BY_V%C5%A8_%C4%90%C4%82NG_KHOA.webm",
         "source_sha1": "1637c53d0ef66d8065b077a34d80cff39d636276", "source_sha256": "2d7d49b215bc391040567b9b330c6676ad5babe6d829e0222015a84957b24962", "source_hash_note": "public source digests; pragma: allowlist secret",
-        "assessment": "Creator explicitly states YouTube video editor; Commons review 2017-07-09."
+        "assessment": "Creator explicitly states YouTube video editor; Commons review 2017-07-09.",
+        "numeric_scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159939370144,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
       }
     },
     {
@@ -3361,19 +3385,25 @@
         "observed_hold_max": 6.1,
         "cut_density": 0.36111,
         "palette": "film",
-        "format": "landscape"
+        "format": "landscape",
+        "ai": {"content":"Hands, leather, watch parts, Louis Vuitton logo","sample_times":[1.25,6,10.5,16.55,21.3,25.8,31.85,36.6,41.1]}
       },
       "origin": {
         "measured_on": "2026-12-25",
-        "model": null,
+        "model": "qwen3-vl:4b-instruct",
         "validation_run": 51728394314,
         "source_commit": "93d91f1542e44298d590013483ea82185b774c3f", "source_commit_note": "public Git commit; pragma: allowlist secret",
-        "scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
-        "observation_run": null,
-        "observation_commit": null,
+        "scope": "Original numeric measurements unchanged; title-blind sampled still content observation only; no temporal technique, audio, identity, quality or popularity inference",
+        "observation_run": 51737159159,
+        "observation_commit": "c4da734ad6021a8734d7867f0c8663cf8477829d", "observation_commit_note": "public Git commit; pragma: allowlist secret",
         "source_edition": "https://upload.wikimedia.org/wikipedia/commons/f/f7/Louis_Vuitton_-_Artisanat_d%27art.webm",
         "source_sha1": "0c53ea126d93323c02afa34518f773e9f1346d55", "source_sha256": "86e991f64b467ad100bf066f36553898ec2f92b19351dc9fe410ee7017552a34", "source_hash_note": "public source digests; pragma: allowlist secret",
-        "assessment": "Studio bag craftsmanship promo, reviewed Vimeo license; same creator group mahema-productions."
+        "assessment": "Studio bag craftsmanship promo, reviewed Vimeo license; same creator group mahema-productions.",
+        "numeric_scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159939370144,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
       }
     },
     {
@@ -3423,19 +3453,25 @@
         "observed_hold_max": 9.2,
         "cut_density": 0.41667,
         "palette": "gold",
-        "format": "landscape"
+        "format": "landscape",
+        "ai": {"content":"Hands crafting red leather furniture","sample_times":[1.25,6,10.5,17.53,22.28,26.78,33.81,38.56,43.06]}
       },
       "origin": {
         "measured_on": "2026-12-25",
-        "model": null,
+        "model": "qwen3-vl:4b-instruct",
         "validation_run": 51728394314,
         "source_commit": "93d91f1542e44298d590013483ea82185b774c3f", "source_commit_note": "public Git commit; pragma: allowlist secret",
-        "scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
-        "observation_run": null,
-        "observation_commit": null,
+        "scope": "Original numeric measurements unchanged; title-blind sampled still content observation only; no temporal technique, audio, identity, quality or popularity inference",
+        "observation_run": 51737159159,
+        "observation_commit": "c4da734ad6021a8734d7867f0c8663cf8477829d", "observation_commit_note": "public Git commit; pragma: allowlist secret",
         "source_edition": "https://upload.wikimedia.org/wikipedia/commons/4/4e/Louis_Vuitton_Savoir-faire.webm",
         "source_sha1": "e947af70f6ca511f17dba410ec2d32250f87ca8a", "source_sha256": "8a2970cfb7d14b89f26958183e2b8dff72cc47ccc9896e6d985394b757ea2d81", "source_hash_note": "public source digests; pragma: allowlist secret",
-        "assessment": "Separate studio furniture craft film, reviewed Vimeo license; same creator group mahema-productions."
+        "assessment": "Separate studio furniture craft film, reviewed Vimeo license; same creator group mahema-productions.",
+        "numeric_scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159939370144,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
       }
     },
     {
@@ -3483,19 +3519,25 @@
         "observed_hold_max": 12,
         "cut_density": 0.25,
         "palette": "film",
-        "format": "landscape"
+        "format": "landscape",
+        "ai": {"content":"skateboarders, cars, logo, two people","sample_times":[1.25,6,10.5,55.961,60.711,65.21,110.671,115.421,119.921]}
       },
       "origin": {
         "measured_on": "2026-12-25",
-        "model": null,
+        "model": "qwen3-vl:4b-instruct",
         "validation_run": 51728394314,
         "source_commit": "93d91f1542e44298d590013483ea82185b774c3f", "source_commit_note": "public Git commit; pragma: allowlist secret",
-        "scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
-        "observation_run": null,
-        "observation_commit": null,
+        "scope": "Original numeric measurements unchanged; title-blind sampled still content observation only; no temporal technique, audio, identity, quality or popularity inference",
+        "observation_run": 51737159159,
+        "observation_commit": "c4da734ad6021a8734d7867f0c8663cf8477829d", "observation_commit_note": "public Git commit; pragma: allowlist secret",
         "source_edition": "https://upload.wikimedia.org/wikipedia/commons/5/5d/Freeride_Skateboarding_%26_Downhill_Slides.webm",
         "source_sha1": "3f937f8b74064a869a6068dbe73bac416879f855", "source_sha256": "450194b61cfbcd47c70f2816351a4d5c952ded9a00ec8a80765424c7cbd6c5ff", "source_hash_note": "public source digests; pragma: allowlist secret",
-        "assessment": "Original team promotional short, human license review 2015-05-29."
+        "assessment": "Original team promotional short, human license review 2015-05-29.",
+        "numeric_scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159939370598,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
       }
     },
     {
@@ -3544,19 +3586,25 @@
         "observed_hold_max": 4.5,
         "cut_density": 0.38889,
         "palette": "film",
-        "format": "landscape"
+        "format": "landscape",
+        "ai": {"content":"Water park scenes with surfers and lifeguard buoy","sample_times":[1.25,6,10.5,50.855,55.605,60.105,100.461,105.211,109.711]}
       },
       "origin": {
         "measured_on": "2026-12-25",
-        "model": null,
+        "model": "qwen3-vl:4b-instruct",
         "validation_run": 51728394314,
         "source_commit": "93d91f1542e44298d590013483ea82185b774c3f", "source_commit_note": "public Git commit; pragma: allowlist secret",
-        "scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
-        "observation_run": null,
-        "observation_commit": null,
+        "scope": "Original numeric measurements unchanged; title-blind sampled still content observation only; no temporal technique, audio, identity, quality or popularity inference",
+        "observation_run": 51737159159,
+        "observation_commit": "c4da734ad6021a8734d7867f0c8663cf8477829d", "observation_commit_note": "public Git commit; pragma: allowlist secret",
         "source_edition": "https://upload.wikimedia.org/wikipedia/commons/f/f1/UCF_Surf_Team_at_Typhoon_Lagoon.webm",
         "source_sha1": "cddbaa243b6693942d12e1f98604244a1256f18a", "source_sha256": "15361a245dd55098995a532f8318c94011dcf7a90cb69b394629c4d46e7ae459", "source_hash_note": "public source digests; pragma: allowlist secret",
-        "assessment": "Explicit edit and secondary camera credits; Commons confirms original audio removed; human review 2017-04-23."
+        "assessment": "Explicit edit and secondary camera credits; Commons confirms original audio removed; human review 2017-04-23.",
+        "numeric_scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159939370598,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
       }
     },
     {
@@ -3605,19 +3653,25 @@
         "observed_hold_max": 12,
         "cut_density": 0.11111,
         "palette": "gold",
-        "format": "landscape"
+        "format": "landscape",
+        "ai": {"content":"Dutch village scenes and sunset over water","sample_times":[1.25,6,10.5,107.15,111.9,116.4,213.05,217.8,222.3]}
       },
       "origin": {
         "measured_on": "2026-12-25",
-        "model": null,
+        "model": "qwen3-vl:4b-instruct",
         "validation_run": 51728394314,
         "source_commit": "93d91f1542e44298d590013483ea82185b774c3f", "source_commit_note": "public Git commit; pragma: allowlist secret",
-        "scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
-        "observation_run": null,
-        "observation_commit": null,
+        "scope": "Original numeric measurements unchanged; title-blind sampled still content observation only; no temporal technique, audio, identity, quality or popularity inference",
+        "observation_run": 51737159159,
+        "observation_commit": "c4da734ad6021a8734d7867f0c8663cf8477829d", "observation_commit_note": "public Git commit; pragma: allowlist secret",
         "source_edition": "https://upload.wikimedia.org/wikipedia/commons/a/a5/Moodfilm_-_Frysl%C3%A2n_-_no_audio.webm",
         "source_sha1": "b9eda2f0d7fb1d8ca4565fe52e2577732ed6fd03", "source_sha256": "16c30d4e7df6b5dc51993c4e97caad4cc94e6e79a9458efbf0dbb4a3f6fdf68b", "source_hash_note": "public source digests; pragma: allowlist secret",
-        "assessment": "Professional promotional moodfilm, RAW shots and DaVinci Resolve grading described; explicit no-audio edition; Vimeo reviewed 2019-12-10."
+        "assessment": "Professional promotional moodfilm, RAW shots and DaVinci Resolve grading described; explicit no-audio edition; Vimeo reviewed 2019-12-10.",
+        "numeric_scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159939370598,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
       }
     },
     {
@@ -3665,19 +3719,25 @@
         "observed_hold_max": 12,
         "cut_density": 0.08333,
         "palette": "film",
-        "format": "landscape"
+        "format": "landscape",
+        "ai": {"content":"apple harvesting and preparation steps","sample_times":[1.25,6,10.5,58.862,63.612,68.112,116.474,121.224,125.724]}
       },
       "origin": {
         "measured_on": "2026-12-25",
-        "model": null,
+        "model": "qwen3-vl:4b-instruct",
         "validation_run": 51728394314,
         "source_commit": "93d91f1542e44298d590013483ea82185b774c3f", "source_commit_note": "public Git commit; pragma: allowlist secret",
-        "scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
-        "observation_run": null,
-        "observation_commit": null,
+        "scope": "Original numeric measurements unchanged; title-blind sampled still content observation only; no temporal technique, audio, identity, quality or popularity inference",
+        "observation_run": 51737159159,
+        "observation_commit": "c4da734ad6021a8734d7867f0c8663cf8477829d", "observation_commit_note": "public Git commit; pragma: allowlist secret",
         "source_edition": "https://upload.wikimedia.org/wikipedia/commons/a/ac/How_to_Make_an_Apple_Crumble.webm",
         "source_sha1": "df880e6d783d501e1dcb8384f4334de30cb4829b", "source_sha256": "48d730c158d97bc20996a9bd7e6c4d67d804d83e64b9200a59be7ecde8496199", "source_hash_note": "public source digests; pragma: allowlist secret",
-        "assessment": "Original short film explicit camera/edit credits; Vimeo review 2019-12-13."
+        "assessment": "Original short film explicit camera/edit credits; Vimeo review 2019-12-13.",
+        "numeric_scope": "visual-only sampled windows, bounded-shot measurements; numeric observations only, no model description; no whole-film pace, audio, narrative or popularity inference",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159939370598,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
       }
     },
     {
@@ -3725,19 +3785,25 @@
         "observed_hold_max": 12,
         "cut_density": 0.13889,
         "palette": "violet",
-        "format": "landscape"
+        "format": "landscape",
+        "ai": {"content":"Animals in futuristic nightclub scenes","sample_times":[1.25,6,10.5,80.192,84.942,89.442,159.133,163.883,168.383]}
       },
       "origin": {
         "measured_on": "2026-12-25",
-        "model": null,
+        "model": "qwen3-vl:4b-instruct",
         "validation_run": 51732073820,
         "source_commit": "93d91f1542e44298d590013483ea82185b774c3f", "source_commit_note": "public Git commit; pragma: allowlist secret",
-        "scope": "visual-only sampled windows, bounded-shot measurements; independent numeric pass, no model observation or audio analysis; no virality or creative-quality claim",
-        "observation_run": null,
-        "observation_commit": null,
+        "scope": "Original numeric measurements unchanged; title-blind sampled still content observation only; no temporal technique, audio, identity, quality or popularity inference",
+        "observation_run": 51737159159,
+        "observation_commit": "c4da734ad6021a8734d7867f0c8663cf8477829d", "observation_commit_note": "public Git commit; pragma: allowlist secret",
         "source_edition": "https://upload.wikimedia.org/wikipedia/commons/b/bf/Caravan_Palace_-_Lone_Digger_%28Official_Music_Video%29_%28silent%29.webm",
         "source_sha1": "3f85a284f394004d99bff14c95e1d25b4de63025", "source_sha256": "0649123c96fd580e0057f499695e93487a42f557b5dea2e60d53a4f755034d45", "source_hash_note": "public source digests; pragma: allowlist secret",
-        "assessment": "Original producer Agence Cumulus, archived license independently reviewed by INeverCry 2016-02-11. Exact 2025-09-10 silent revision with no audio stream. Animated electro-swing video, not rap or real performer portrait."
+        "assessment": "Original producer Agence Cumulus, archived license independently reviewed by INeverCry 2016-02-11. Exact 2025-09-10 silent revision with no audio stream. Animated electro-swing video, not rap or real performer portrait.",
+        "numeric_scope": "visual-only sampled windows, bounded-shot measurements; independent numeric pass, no model observation or audio analysis; no virality or creative-quality claim",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159939370598,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
       }
     },
     {
@@ -3785,19 +3851,598 @@
         "observed_hold_max": 9.4,
         "cut_density": 0.47222,
         "palette": "violet",
-        "format": "landscape"
+        "format": "landscape",
+        "ai": {"content":"Snowman Presents, App Store release date","sample_times":[1.25,6,10.5,47.416,52.166,56.666,93.583,98.333,102.833]}
       },
       "origin": {
         "measured_on": "2026-12-25",
-        "model": null,
+        "model": "qwen3-vl:4b-instruct",
         "validation_run": 51732073820,
         "source_commit": "93d91f1542e44298d590013483ea82185b774c3f", "source_commit_note": "public Git commit; pragma: allowlist secret",
-        "scope": "visual-only sampled windows, bounded-shot measurements; independent numeric pass, no model observation or audio analysis; no virality or creative-quality claim",
-        "observation_run": null,
-        "observation_commit": null,
+        "scope": "Original numeric measurements unchanged; title-blind sampled still content observation only; no temporal technique, audio, identity, quality or popularity inference",
+        "observation_run": 51737159159,
+        "observation_commit": "c4da734ad6021a8734d7867f0c8663cf8477829d", "observation_commit_note": "public Git commit; pragma: allowlist secret",
         "source_edition": "https://upload.wikimedia.org/wikipedia/commons/2/2b/Alto%27s_Adventure_trailer.webm",
         "source_sha1": "a795bdfdc3cec8a6479bf7a849c3a1829715d733", "source_sha256": "d26af15dbdca843fa7366ff28cdf7acbd46b33c3de46de3a8f7d01ed8da3b31e", "source_hash_note": "public source digests; pragma: allowlist secret",
-        "assessment": "VRT 2015032510006039 copyright holder directly authorized the visual material; exact 2015 edition explicitly stripped separately licensed audio. Publisher metadata VP8 1076x606 30fps, no audio."
+        "assessment": "VRT 2015032510006039 copyright holder directly authorized the visual material; exact 2015 edition explicitly stripped separately licensed audio. Publisher metadata VP8 1076x606 30fps, no audio.",
+        "numeric_scope": "visual-only sampled windows, bounded-shot measurements; independent numeric pass, no model observation or audio analysis; no virality or creative-quality claim",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159939370598,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
+      }
+    },
+    {
+      "payload": {
+        "url": "https://commons.wikimedia.org/wiki/File:Zokune_-_Tanuki_Musume_Ponko_(2022)_(without_audio_variant).webm",
+        "rights_url": "https://creativecommons.org/licenses/by/3.0/",
+        "title": "Zokune - Tanuki Musume Ponko (2022), without audio",
+        "credit": "zokune (\u30be\u30af\u30cd)",
+        "license": "CC BY 3.0; creator-published visual-only variant, Commons license reviewed 2022-10-26",
+        "site": "curated",
+        "source_duration": 167.417,
+        "sample_windows": [
+          [
+            0,
+            12
+          ],
+          [
+            77.709,
+            89.709
+          ],
+          [
+            155.417,
+            167.417
+          ]
+        ],
+        "tags": [
+          "anime",
+          "2D animation",
+          "independent film",
+          "visual narrative"
+        ],
+        "sha256": "2518a31682b57094f2d7dd574dd3e25edd3a9dda12e9a5e4adf089014aa2c1fe", "_hash_note": "public content digest; pragma: allowlist secret"
+      },
+      "profile": {
+        "dur": 36,
+        "hits": 0.16667,
+        "cuts": 9,
+        "bw": 0.00833,
+        "lum": 143.82816,
+        "sat": 69.79821,
+        "hue": 26.39345,
+        "aspect": 1.77778,
+        "pace_shots": 1,
+        "pace_coverage": 0.06667,
+        "observed_hold_max": 12,
+        "cut_density": 0.25,
+        "palette": "film",
+        "format": "landscape",
+        "ai": {
+          "content": "Anime characters, text, hand, street scene",
+          "sample_times": [
+            1.25,
+            6,
+            10.5,
+            78.959,
+            83.709,
+            88.209,
+            156.667,
+            161.417,
+            165.917
+          ]
+        }
+      },
+      "origin": {
+        "measured_on": "2026-12-25",
+        "model": "qwen3-vl:4b-instruct",
+        "validation_run": 51740874063,
+        "source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "source_commit_note": "public Git commit; pragma: allowlist secret",
+        "scope": "Visual-only sampled windows, observed cut counts and palette; title-blind sampled still content observation only; no temporal technique, audio, identity, quality or popularity inference",
+        "observation_run": 51740874063,
+        "observation_commit": "967d53b674488bd3dcecb532d429ed660b31ff34", "observation_commit_note": "public Git commit; pragma: allowlist secret",
+        "source_edition": "https://upload.wikimedia.org/wikipedia/commons/a/a8/Zokune_-_Tanuki_Musume_Ponko_%282022%29_%28without_audio_variant%29.webm",
+        "source_sha1": "eca6167c479e8723b088587eccdb4d985fa956f6",
+        "source_sha256": "2518a31682b57094f2d7dd574dd3e25edd3a9dda12e9a5e4adf089014aa2c1fe", "source_hash_note": "public source digests; pragma: allowlist secret",
+        "source_bytes": 40889775,
+        "assessment": "Original 2022 anime short; independent GRuban review, explicitly copyrighted audio removed; exact VP9-only publisher metadata.",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159951235703,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
+      }
+    },
+    {
+      "payload": {
+        "url": "https://commons.wikimedia.org/wiki/File:Balle_contact_012_-_contact_juggling.webm",
+        "rights_url": "https://creativecommons.org/licenses/by/3.0/",
+        "title": "Balle contact 012 - contact juggling",
+        "credit": "Vincent TCHENG CHANG",
+        "license": "CC BY 3.0; creator-published source, Commons reviewed 2015-10-14, audio removed",
+        "site": "curated",
+        "source_duration": 116.16,
+        "sample_windows": [
+          [
+            0,
+            12
+          ],
+          [
+            52.08,
+            64.08
+          ],
+          [
+            104.16,
+            116.16
+          ]
+        ],
+        "tags": [
+          "juggling",
+          "physical performance",
+          "movement",
+          "training montage"
+        ],
+        "sha256": "7c84529c2bd852b21b3935c9b5aef18a783bac8afdf58214f7f146712fffca90", "_hash_note": "public content digest; pragma: allowlist secret"
+      },
+      "profile": {
+        "dur": 36,
+        "hits": 0.25,
+        "cuts": 16,
+        "bw": 0.025,
+        "lum": 137.53976,
+        "sat": 55.68112,
+        "hue": 5.47137,
+        "aspect": 1.77917,
+        "pace_shots": 0,
+        "pace_coverage": 0,
+        "observed_hold_max": 7.7,
+        "cut_density": 0.44444,
+        "palette": "gold",
+        "format": "landscape",
+        "ai": {
+          "content": "Man holding clear glass ball in various positions",
+          "sample_times": [
+            1.25,
+            6,
+            10.5,
+            53.33,
+            58.08,
+            62.58,
+            105.41,
+            110.16,
+            114.66
+          ]
+        }
+      },
+      "origin": {
+        "measured_on": "2026-12-25",
+        "model": "qwen3-vl:4b-instruct",
+        "validation_run": 51740874063,
+        "source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "source_commit_note": "public Git commit; pragma: allowlist secret",
+        "scope": "Visual-only sampled windows, observed cut counts and palette; title-blind sampled still content observation only; no temporal technique, audio, identity, quality or popularity inference",
+        "observation_run": 51740874063,
+        "observation_commit": "967d53b674488bd3dcecb532d429ed660b31ff34", "observation_commit_note": "public Git commit; pragma: allowlist secret",
+        "source_edition": "https://upload.wikimedia.org/wikipedia/commons/b/b7/Balle_contact_012_-_contact_juggling.webm",
+        "source_sha1": "5e0eb21a4c9a7a97bd87c1c3b33c0d705f97da3b",
+        "source_sha256": "7c84529c2bd852b21b3935c9b5aef18a783bac8afdf58214f7f146712fffca90", "source_hash_note": "public source digests; pragma: allowlist secret",
+        "source_bytes": 28054115,
+        "assessment": "Creator describes montage of two practice sessions; review by Jeff the Obscure; exact VP8-only metadata.",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159951235703,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
+      }
+    },
+    {
+      "payload": {
+        "url": "https://commons.wikimedia.org/wiki/File:%E6%97%A5%E9%9F%93%E4%B8%A1%E9%A6%96%E8%84%B3%E3%81%AB%E3%82%88%E3%82%8B%E3%83%89%E3%83%A9%E3%83%A0%E3%82%BB%E3%83%83%E3%82%B7%E3%83%A7%E3%83%B3_%E9%AB%98%E5%B8%82%E7%B7%8F%E7%90%86_-shorts.webm",
+        "rights_url": "https://creativecommons.org/licenses/by/4.0/",
+        "title": "Japan\u2013South Korea leaders drum session, official vertical short",
+        "credit": "Cabinet Secretariat, Japan",
+        "license": "Japan Public Data License v1.0, compatible CC BY 4.0; official institutional visual short, Commons reviewed 2026-02-21; audio removed",
+        "site": "curated",
+        "source_duration": 59.1,
+        "sample_windows": [
+          [
+            0,
+            12
+          ],
+          [
+            23.55,
+            35.55
+          ],
+          [
+            47.1,
+            59.1
+          ]
+        ],
+        "tags": [
+          "drumming",
+          "performance",
+          "vertical short",
+          "institutional edit"
+        ],
+        "sha256": "00df53fa35d70b1e5d5528d8ec9a05cc213efa15095c2e90d4b7c57d0b49fe85", "_hash_note": "public content digest; pragma: allowlist secret"
+      },
+      "profile": {
+        "dur": 36,
+        "hits": 0,
+        "cuts": 6,
+        "bw": 0,
+        "lum": 129.02294,
+        "sat": 87.92694,
+        "hue": 12.69151,
+        "aspect": 0.5625,
+        "pace_shots": 3,
+        "pace_coverage": 0.33611,
+        "observed_hold_max": 7.7,
+        "cut_density": 0.16667,
+        "palette": "gold",
+        "format": "vertical",
+        "ai": {
+          "content": "Two people in blue uniforms with drums and flags",
+          "sample_times": [
+            1.25,
+            6,
+            10.5,
+            24.8,
+            29.55,
+            34.05,
+            48.35,
+            53.1,
+            57.6
+          ]
+        }
+      },
+      "origin": {
+        "measured_on": "2026-12-25",
+        "model": "qwen3-vl:4b-instruct",
+        "validation_run": 51740874063,
+        "source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "source_commit_note": "public Git commit; pragma: allowlist secret",
+        "scope": "Visual-only sampled windows, observed cut counts and palette; title-blind sampled still content observation only; no temporal technique, audio, identity, quality or popularity inference",
+        "observation_run": 51740874063,
+        "observation_commit": "967d53b674488bd3dcecb532d429ed660b31ff34", "observation_commit_note": "public Git commit; pragma: allowlist secret",
+        "source_edition": "https://upload.wikimedia.org/wikipedia/commons/c/cf/%E6%97%A5%E9%9F%93%E4%B8%A1%E9%A6%96%E8%84%B3%E3%81%AB%E3%82%88%E3%82%8B%E3%83%89%E3%83%A9%E3%83%A0%E3%82%BB%E3%83%83%E3%82%B7%E3%83%A7%E3%83%B3_%E9%AB%98%E5%B8%82%E7%B7%8F%E7%90%86_-shorts.webm",
+        "source_sha1": "5ed6740c7a8c3763ab4d0b8fb39f0e4fe12da689",
+        "source_sha256": "00df53fa35d70b1e5d5528d8ec9a05cc213efa15095c2e90d4b7c57d0b49fe85", "source_hash_note": "public source digests; pragma: allowlist secret",
+        "source_bytes": 9664586,
+        "assessment": "Public institutional short; reviewed by Sikander, audio removed to prevent copyright; exact AV1-only metadata; no endorsement or quality inference.",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159951235703,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
+      }
+    },
+    {
+      "payload": {
+        "url": "https://commons.wikimedia.org/wiki/File:Dark_Souls_III_-_Launch_Trailer_-_no_audio.webm",
+        "rights_url": "https://creativecommons.org/licenses/by/3.0/",
+        "title": "Dark Souls III - Launch Trailer - no audio",
+        "credit": "Bandai Namco Entertainment America",
+        "license": "CC BY 3.0; official studio trailer, Commons reviewed 2016-05-02, copyrighted audio removed",
+        "site": "curated",
+        "source_duration": 177.811,
+        "sample_windows": [
+          [
+            0,
+            12
+          ],
+          [
+            82.906,
+            94.906
+          ],
+          [
+            165.811,
+            177.811
+          ]
+        ],
+        "tags": [
+          "gaming",
+          "cinematic trailer",
+          "dark fantasy",
+          "action game",
+          "studio promo"
+        ],
+        "sha256": "a8240d44cbd67436d332d7d4b228ce8bfbcbf51cc36920e18351068736ba5768", "_hash_note": "public content digest; pragma: allowlist secret"
+      },
+      "profile": {
+        "dur": 36,
+        "hits": 0,
+        "cuts": 2,
+        "bw": 0.04167,
+        "lum": 42.97926,
+        "sat": 88.37231,
+        "hue": 52.20678,
+        "aspect": 1.77778,
+        "pace_shots": 0,
+        "pace_coverage": 0,
+        "observed_hold_max": 12,
+        "cut_density": 0.05556,
+        "palette": "gold",
+        "format": "landscape",
+        "ai": {
+          "content": "Blood Violence, Embrace the Darkness",
+          "sample_times": [
+            1.25,
+            6,
+            10.5,
+            84.156,
+            88.906,
+            93.406,
+            167.061,
+            171.811,
+            176.311
+          ]
+        }
+      },
+      "origin": {
+        "measured_on": "2026-12-25",
+        "model": "qwen3-vl:4b-instruct",
+        "validation_run": 51741953585,
+        "source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "source_commit_note": "public Git commit; pragma: allowlist secret",
+        "scope": "Visual-only measured windows; title-blind sampled still content observation only; no motion technique, audio, identity, quality or popularity inference",
+        "observation_run": 51741953585,
+        "observation_commit": "c27f2a0315814d66636df57634f51c9921958e54", "observation_commit_note": "public Git commit; pragma: allowlist secret",
+        "source_edition": "https://upload.wikimedia.org/wikipedia/commons/4/44/Dark_Souls_III_-_Launch_Trailer_-_no_audio.webm",
+        "source_sha1": "c7663cca50d03a8b2fc9513bcd4f6ea46bbe724d",
+        "source_sha256": "a8240d44cbd67436d332d7d4b228ce8bfbcbf51cc36920e18351068736ba5768", "source_hash_note": "public source digests; pragma: allowlist secret",
+        "source_bytes": 118880037,
+        "assessment": "Original publishing studio's trailer; exact video-only variant confirmed by independent human reviewer INeverCry, VP8-only metadata. No other footage or soundtrack license inferred.",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159954683382,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
+      }
+    },
+    {
+      "payload": {
+        "url": "https://commons.wikimedia.org/wiki/File:Rock_My_BFDI.webm",
+        "rights_url": "https://creativecommons.org/licenses/by/3.0/",
+        "title": "Rock My BFDI (silent visual edition)",
+        "credit": "jacknjellify",
+        "license": "CC BY 3.0; original character creator's released specific visual work, Commons reviewed 2025-11-03; copyrighted audio muted",
+        "site": "curated",
+        "source_duration": 185.167,
+        "sample_windows": [
+          [
+            0,
+            12
+          ],
+          [
+            86.584,
+            98.584
+          ],
+          [
+            173.167,
+            185.167
+          ]
+        ],
+        "tags": [
+          "animated music video visual",
+          "2D animation",
+          "online animation",
+          "comedy edit"
+        ],
+        "sha256": "b016b954883da5fc8ca44dfb348400ca5aadf5260e544f94c08dda5554f9fb34", "_hash_note": "public content digest; pragma: allowlist secret"
+      },
+      "profile": {
+        "dur": 36,
+        "hits": 0,
+        "cuts": 5,
+        "bw": 0.04167,
+        "lum": 214.51803,
+        "sat": 84.05507,
+        "hue": 52.46322,
+        "aspect": 1.77778,
+        "pace_shots": 2,
+        "pace_coverage": 0.03056,
+        "observed_hold_max": 12,
+        "cut_density": 0.13889,
+        "palette": "film",
+        "format": "landscape",
+        "ai": {
+          "content": "Cartoon characters in various scenes and settings",
+          "sample_times": [
+            1.25,
+            6,
+            10.5,
+            87.834,
+            92.584,
+            97.084,
+            174.417,
+            179.167,
+            183.667
+          ]
+        }
+      },
+      "origin": {
+        "measured_on": "2026-12-25",
+        "model": "qwen3-vl:4b-instruct",
+        "validation_run": 51741953585,
+        "source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "source_commit_note": "public Git commit; pragma: allowlist secret",
+        "scope": "Visual-only measured windows; title-blind sampled still content observation only; no motion technique, audio, identity, quality or popularity inference",
+        "observation_run": 51741953585,
+        "observation_commit": "c27f2a0315814d66636df57634f51c9921958e54", "observation_commit_note": "public Git commit; pragma: allowlist secret",
+        "source_edition": "https://upload.wikimedia.org/wikipedia/commons/a/a1/Rock_My_BFDI.webm",
+        "source_sha1": "3eb10f0a8502e06f3ad12412e0b273219585035d",
+        "source_sha256": "b016b954883da5fc8ca44dfb348400ca5aadf5260e544f94c08dda5554f9fb34", "source_hash_note": "public source digests; pragma: allowlist secret",
+        "source_bytes": 27181535,
+        "assessment": "Creator's own visual animation, licensed specific character depictions; human reviewer Tvpuppy confirmed. Exact one AV1 picture stream; no other character depictions or soundtrack license inferred.",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159954683382,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
+      }
+    },
+    {
+      "payload": {
+        "url": "https://commons.wikimedia.org/wiki/File:Minicamp_day_1_highlights_of_WR_Calvin_Ridley.webm",
+        "rights_url": "https://creativecommons.org/licenses/by/3.0/",
+        "title": "Minicamp day 1 highlights of WR Calvin Ridley",
+        "credit": "Atlanta Falcons",
+        "license": "CC BY 3.0; official Atlanta Falcons practice highlight; Commons reviewed 2018-06-27; exact visual-only edition",
+        "site": "curated",
+        "source_duration": 19.252,
+        "sample_windows": [
+          [
+            0,
+            19.252
+          ]
+        ],
+        "tags": [
+          "American football",
+          "practice highlight",
+          "football athlete",
+          "sports short",
+          "team media"
+        ],
+        "sha256": "7c9286a2b81264ec35f24a953dba9241a33b6212fc35c7ff4268b5596c1725ee", "_hash_note": "public content digest; pragma: allowlist secret"
+      },
+      "profile": {
+        "dur": 19.3,
+        "hits": 0.05181,
+        "cuts": 3,
+        "bw": 0,
+        "lum": 107.35524,
+        "sat": 111.81593,
+        "hue": 25.62088,
+        "aspect": 1.77778,
+        "pace_shots": 0,
+        "pace_coverage": 0,
+        "observed_hold_max": 6.3,
+        "cut_density": 0.15544,
+        "motion_arc": [
+          15.079,
+          19.489,
+          30.273,
+          19.646
+        ],
+        "cut_arc": [
+          0,
+          2,
+          0,
+          1
+        ],
+        "palette": "gold",
+        "format": "landscape",
+        "fade_out": true,
+        "ai": {
+          "content": "Football players practicing at mini camp",
+          "sample_times": [
+            1,
+            3,
+            5.25,
+            7.5,
+            10,
+            12.25,
+            14.5,
+            16.75,
+            18.5
+          ]
+        }
+      },
+      "origin": {
+        "measured_on": "2026-12-25",
+        "model": "qwen3-vl:4b-instruct",
+        "validation_run": 51743018451,
+        "source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "source_commit_note": "public Git commit; pragma: allowlist secret",
+        "scope": "Visual-only measured windows; title-blind sampled still content observation only; no motion technique, audio, identity, quality or popularity inference",
+        "observation_run": 51743018451,
+        "observation_commit": "607f5276821e3b5e14e13bfc3a82c51bb12f7107", "observation_commit_note": "public Git commit; pragma: allowlist secret",
+        "source_edition": "https://upload.wikimedia.org/wikipedia/commons/5/57/Minicamp_day_1_highlights_of_WR_Calvin_Ridley.webm",
+        "source_sha1": "cbb7e0597b0f0e892a7235ccb85662bf5a92f29e",
+        "source_sha256": "7c9286a2b81264ec35f24a953dba9241a33b6212fc35c7ff4268b5596c1725ee", "source_hash_note": "public source digests; pragma: allowlist secret",
+        "source_bytes": 9148990,
+        "assessment": "Original publishing team's training highlight; human reviewer Explicit confirmed license. Exact single VP8 video stream; no match broadcast or soundtrack permission implied.",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159958148670,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
+      }
+    },
+    {
+      "payload": {
+        "url": "https://commons.wikimedia.org/wiki/File:Let%27s_Go_Knicks_-_NYC_Mayor%27s_Office_(edited).webm",
+        "rights_url": "https://creativecommons.org/licenses/by/4.0/",
+        "title": "Let's Go Knicks - NYC Mayor's Office (edited silent edition)",
+        "credit": "NYC Mayor's Office",
+        "license": "CC BY 4.0 official NYC Mayor's Office; exact silent edition explicitly deemed acceptable by Wikimedia Commons video copyright guidance, de minimis incidental nonfree elements",
+        "site": "curated",
+        "source_duration": 29.697,
+        "sample_windows": [
+          [
+            0,
+            29.697
+          ]
+        ],
+        "tags": [
+          "basketball fandom",
+          "NBA Finals promotional edit",
+          "sports hype",
+          "city fan culture",
+          "short promo"
+        ],
+        "sha256": "b533cbde7782f128579717f0729b65a79fa83faa9eb823cc904b2f98489f231b", "_hash_note": "public content digest; pragma: allowlist secret"
+      },
+      "profile": {
+        "dur": 29.7,
+        "hits": 0.37037,
+        "cuts": 29,
+        "bw": 0.10774,
+        "lum": 118.28687,
+        "sat": 90.4832,
+        "hue": 0.42468,
+        "aspect": 1.77778,
+        "pace_shots": 7,
+        "pace_coverage": 0.30303,
+        "observed_hold_max": 2.5,
+        "cut_density": 0.97643,
+        "motion_arc": [
+          26.421,
+          37.285,
+          30.508,
+          18.156
+        ],
+        "cut_arc": [
+          3,
+          12,
+          7,
+          7
+        ],
+        "palette": "gold",
+        "format": "landscape",
+        "fade_out": false,
+        "ai": {
+          "content": "New York Knicks, street signs, city scenes",
+          "sample_times": [
+            1.5,
+            4.75,
+            8.25,
+            11.75,
+            15.25,
+            19,
+            22.5,
+            26,
+            29
+          ]
+        }
+      },
+      "origin": {
+        "measured_on": "2026-12-25",
+        "model": "qwen3-vl:4b-instruct",
+        "validation_run": 51743298052,
+        "source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "source_commit_note": "public Git commit; pragma: allowlist secret",
+        "scope": "Visual-only measured windows; title-blind sampled still content observation only; no motion technique, audio, identity, quality or popularity inference",
+        "observation_run": 51743298052,
+        "observation_commit": "eb5e29f30e79abda491e49d361b70448953a9fbf", "observation_commit_note": "public Git commit; pragma: allowlist secret",
+        "source_edition": "https://upload.wikimedia.org/wikipedia/commons/5/53/Let%27s_Go_Knicks_-_NYC_Mayor%27s_Office_%28edited%29.webm",
+        "source_sha1": "da46f1bd2ae61a195f0bccd8e2747cb3a92fe8b8",
+        "source_sha256": "b533cbde7782f128579717f0729b65a79fa83faa9eb823cc904b2f98489f231b", "source_hash_note": "public source digests; pragma: allowlist secret",
+        "source_bytes": 6245528,
+        "assessment": "Original publishing municipal office grant CC BY4, Commons:Video copyright guidance independently identifies this exact silent edition as acceptable, incidental logos/bagel sign/one archival photo de minimis: https://commons.wikimedia.org/wiki/Commons:Video#Videos_and_copyright . Audio stream fully removed 2026-06-19; official publisher metadata exactly one AV1 picture stream. No incidental component crop, redistribution, NBA match footage claim, or soundtrack.",
+        "observation_model_sha256": "84f7ed8042fa7cdbd902f7dcb7d0370e032095047cc3244179f263b77b5bc318", "observation_model_hash_note": "public model digest; pragma: allowlist secret",
+        "observation_source_commit": "a2670f1ef46921a2dd85743a68db66f47e821d5a", "observation_source_commit_note": "public Git commit; pragma: allowlist secret",
+        "observation_job": 159959044131,
+        "observation_scope": "title-blind sampled still images only; no temporal technique/audio/identity/quality inference"
       }
     }
   ]

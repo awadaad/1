@@ -1,5 +1,23 @@
 # Changelog
 
+## 10.0-dev managed candidate identity
+
+- Assign engine 10.0.0-dev and launcher/build 10.0-dev without changing
+  bootstrap protocol 3, data schema 1, package bounds, existing version refs
+  or owner settings. Publication remains subject to exact integrated gates;
+  the version identity does not establish creative preference.
+
+## v10 development checkpoint — landscape as the standard
+
+- Default to 1920×1080 at 60 fps for new jobs and unqualified Auto jobs.
+- Preserve explicit saved/per-brief portrait choices. A deliberately selected
+  portrait template controls aspect only in Auto; reference research and
+  generated learned-style templates cannot override it.
+- Expose the same format choice in Telegram and the CLI. Verified actual
+  silent 1920×1080 and 1080×1920 H.264 outputs: each 180 decoded frames at
+  60 fps with identical silent decoded audio. Controlled visuals and plan;
+  this is a format regression test, not a human preference result.
+
 ## v10 development checkpoint: matched human panel
 
 Preregister distinct rehearsal and human-panel modes. Reject confounded genre/editor allocations before rendering, report per-editor wins, reviewer agreement and side preference, and reject silent tracks in sound cases. No human preference result is implied.
@@ -403,3 +421,28 @@ For explicitly chronological silent requests, use the three grounded model ancho
 - Admit ten additional creator-reviewed, genuinely video-only works with observed internal cuts from a 14-source successful numeric-only run; hold four zero-cut sample records outside the edit library.
 - Preserve 49 previous records, use the Mahema Productions cohort, and enforce bounded pace eligibility without synthetic audio or model descriptions.
 - Verify exact title retrieval, unchanged negative controls, cohort counts and the frozen original22 semantic lexical control.
+
+## v10 development checkpoint: strict chronology within a sole source
+
+- Admit the explicitly chronological, untimed silent one-input case only when three grounded source timestamps strictly increase.
+- Reuse the bounded nonoverlapping source-window planner and actual reader audit; preserve immutable anchors, shot clocks and nonlinear treatments.
+- Measure the decoded source marker in correct, reversed, fixed and intentional nonlinear controls, with identical silence and clean mechanical QC.
+
+## v10 development checkpoint: avoid false source-window exclusions
+
+- Preserve provenance distinguishing coarse observations from bins added
+  solely by exact cut timestamps.
+- Correct a trailing partial-bin penalty only when its verified exact cut
+  lies wholly outside the queried time window; keep all other exclusions.
+- Verify matched actual decoded silent sources and observed grounded
+  storyboard cards, including the legitimate interior-cut control.
+
+## v10 development checkpoint: distinguish sampled anchors from erased output
+
+- Record nearest raw source sample independently of a known renderer
+  full-picture strobe replacement.
+- Do not credit an anchor or measured impulse if its only in-tolerance
+  samples were erased; keep intentional effects and visible neighboring
+  samples eligible.
+- Validate on matched actual decoded marker controls and protect visible
+  story evidence through rank and repair acceptance.

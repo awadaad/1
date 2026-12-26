@@ -1,4 +1,6 @@
-# EditorAI v10 Windows pilot
+# EditorAI 10.0.1 Director preview for Windows
+
+[Start here](START_HERE.md) for the pilot, music library and local campaigns.
 
 To run the development snapshot, send `/stopbot` to any running installation
 and wait for shutdown. Extract the **whole** trusted GitHub branch ZIP. On a
@@ -15,17 +17,27 @@ for progress and `/stopbot` before switching back to the managed launcher.
 
 The pilot runs in the foreground without GitHub sign-in or release discovery.
 `/versions` reports its manifest ID. Version switches are disabled in this
-mode. Each distinct manifest creates a separate runtime. The inherited engine
-version still reads 9.40. Checksums detect damaged files and do not authenticate
-the download. Use an unmodified trusted ZIP. Native Windows testing is pending.
+mode. Each distinct manifest creates a separate runtime. This snapshot reports
+engine 10.0.1-dev. Checksums detect damaged files and do not authenticate the
+download. Use an unmodified trusted ZIP. Engine/version readiness is distinct
+from actual owner GPU/Telegram execution and expert-human preference.
 
 For a local test before pairing, run `py -3.12 -I -B pilot.py --check` from
 the extracted directory. This provisions missing runtimes, checks dependencies
 and renders two synthetic cuts with AI off. It does not contact Telegram.
 
+## What this preview includes
+
+- The director ranks 20 treatments against the message, footage, music and past ratings. Explicit preset, song and time choices have priority.
+- The edit competition checks decoded audio, video, shot timing, source evidence and the opening picture. The local visual comparison requires a working model. The checks cannot certify that an ad will outperform a human editor.
+- Four original tracks are included in the Windows release asset. Audio for music selection comes from local recordings and owner uploads. YouTube discovery is available for footage. TikTok and Instagram discovery in this build use a local, authorized catalog.
+- One-message product campaigns support approved copy, local footage and shot roles. The Telegram menu controls format, music and the number of renders. Ratings bind to a delivered preview.
+
+The sections below also document older managed builds. For this preview, follow [START_HERE.md](START_HERE.md) and run **start_v10.bat**.
+
 ## Managed release launcher
 
-## 9.40 Windows startup and status window
+## 10.0 Windows startup and status window
 
 Stop the old bot first with /stopbot in Telegram. Extract the entire new ZIP to a trusted local folder once. Engine updates leave the launcher in place, so the status window needs this launcher. If already paired, open the new start_editor_bot.bat and approve UAC with the same account. First-time users run setup_editor_bot.bat once. The window you opened stays visible as a read-only status window. It shows startup stages, the active version, Telegram reachability and launcher messages, with live progress in the title bar. The bot runs in a separate hidden process. Clicking, selecting text, Pause, Ctrl+C or closing the window only affect the window, never the bot or an edit. Close it at any time. Double-click start_editor_bot.bat again to reopen it. No administrator prompt appears while the bot runs. Background startup failures still appear in a Windows dialog. The editor and its tools inherit administrator rights.
 
@@ -44,6 +56,20 @@ The editor now compares rendered transitions against decoded audio and can test 
 Fast montages now use attack-aware cuts and multi-frame opening review. See [the comparison protocol](evaluation/README.md) to reproduce the Telegram replay or prepare anonymous ballots against 9.24 and independent human submissions. The original 9.24 ZIP and the media kits are separate downloads.
 
 The Telegram editor and local CLI now share a candidate comparison pipeline. Read [limitations](KNOWN_ISSUES.md) before connecting accounts. This build is for private evaluation.
+
+## Rating delivered previews
+
+Send a score from 1 to 5 for the latest delivered preview, or reply directly
+to an older video. A queued upload becomes eligible only after Telegram
+acknowledges it. An explicit reply to an unrelated message cannot rate a video.
+The bot tracks up to 100 pending ratings for verified previews per chat.
+
+Try `3 too slow`, `2 too fast`, `2 no flashes` or `3 no glow`. Repeated
+corrections among the last eight ratings can adjust future automatic edits.
+Two more faster than slower requests (or the reverse) set pace. Two matching
+effect exclusions suppress that effect. Explicit settings take priority.
+Use `/feedback` to see active corrections. `/style reset` clears corrections
+**and reference edits**. It leaves rating history and queued settings intact.
 
 ## Telegram briefs on v10-creative-engine
 
@@ -65,8 +91,15 @@ Generated titles are optional. The editor asks the local model to avoid
 unsupported factual claims, checks their length and rejects numbers absent
 from the subject and transcript. This cannot verify every claim.
 
-Automatic format now defaults to portrait. Explicit landscape settings still
-take precedence. When the local model is available, it can suggest a preset,
+The standard is **landscape 1920×1080 (16:9), 60 fps**. New jobs default
+to landscape, including Auto without a selected portrait template. Use
+`/format vertical` to save a portrait preference or add `vertical` (or
+`9:16`) to one brief. An explicit saved or per-job landscape/vertical
+choice takes precedence over templates. `/format auto` allows an explicitly
+selected portrait template to supply the portrait aspect; ordinary inspiration
+and learned style profiles cannot change it. Existing saved vertical choices
+are preserved. The CLI accepts `--format landscape|vertical|auto`.
+When the local model is available, it can suggest a preset,
 pace and palette from the brief and observed footage. Explicit style, pace and
 effect exclusions remain in control. A model suggestion uses only supported
 settings and is reused across candidate renders.
@@ -124,7 +157,7 @@ The benchmark creates and removes its own test pattern, pulse track and render f
 
     python editor_ai.py clip.mp4 --music song.wav --mode montage --length 15 --noinspo --out edit.mp4
 
-The CLI uses the project directory unless EDITOR_DATA is set. The normal AI path needs a local Ollama installation. EDITOR_AI=off is an explicit diagnostic mode. It does not disable online media discovery. EDITOR_CANDIDATES accepts 1–4 and defaults to 2. EDITOR_FPS defaults to 60. See [model setup](MODEL_REGISTRY.md) and [test results](BENCHMARKS.md).
+The CLI uses the project directory unless EDITOR_DATA is set. The normal AI path needs a local Ollama installation. EDITOR_AI=off is an explicit diagnostic mode. It does not disable online media discovery. With `EDITOR_CANDIDATES` unset the editor starts with two full alternatives. It can test a third or fourth only for a verified objective rescue opportunity (actual retained story evidence/clean alternate output slots) or exactly byte-identical completed masters. An explicitly set `EDITOR_CANDIDATES=1–4` retains that fixed count; talk and direct templates keep their single-plan behavior. Technical gates are not aesthetic acceptance; extra candidates do not prove human preference. EDITOR_FPS defaults to 60. See [model setup](MODEL_REGISTRY.md) and [test results](BENCHMARKS.md).
 
 ## Automatic song picker
 
@@ -143,9 +176,12 @@ programs are left alone. Downloads require internet access and disk space.
 Then use `setup_editor_bot.bat` for the existing managed installation and
 Telegram pairing. That launcher fetches **published builds**, so it does not
 install the experimental v10 development branch. Python libraries are installed
-into separate managed environments and Ollama model weights are downloaded on
-first use. GitHub CLI may need authentication for the existing updater. The
-prerequisite installer does not install or update NVIDIA drivers.
+into separate managed environments. Ollama weights must already be installed:
+normal edits never automatically install Ollama or pull a new model. Install an
+approved local tag explicitly before requesting model-assisted edits. The editor
+verifies the selected local model files and reports availability separately from
+actual inference evidence. GitHub CLI may need authentication for the existing
+updater. The prerequisite installer does not install or update NVIDIA drivers.
 
 To check external programs without installing them, run
 `py -3.12 windows_prerequisites.py` in a Windows terminal. Native Windows

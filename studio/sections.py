@@ -93,3 +93,25 @@ def transient_mask(level, candidates, hop_s):
         attack = np.percentile(onset, 85)
         if attack > 0 and np.median(tail) < .78 * attack:
             yield index
+
+
+def classify_song_vibe(music, title=''):
+    """Only score the selected recording interval, including subsecond timing."""
+    import numpy as np
+    start=float(music.get('start',0))
+    length=float(music.get('L') or music.get('dur') or 0)
+    acc=music.get('acc') or {}
+    def excerpt(key):
+        data=np.asarray(acc.get(key,()),float)[round(start*100):round((start+length)*100)]
+        return np.clip(data[np.isfinite(data)],0,1)
+    en=excerpt('energy')
+    vocal=excerpt('vocal')
+    if len(en)<4:
+        return {'measured':False,'mood':music.get('mood'),'bpm':music.get('bpm')}
+    levels=[round(float(p.mean()),3) for p in np.array_split(en,4)]
+    energy=float(en.mean())
+    spread=float(np.percentile(en,90)-np.percentile(en,10))
+    return dict(measured=True,energy=round(energy,3),contrast=round(spread,3),arc=levels,
+                vocal_activity=round(float(vocal.mean()),3) if len(vocal) else None,
+                mood='calm' if energy<.38 else 'aggressive' if energy>.72 else 'dynamic' if spread>.43 else 'steady',
+                bpm=music.get('bpm') if not music.get('_unmetered_excerpt') else None)

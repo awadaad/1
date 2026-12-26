@@ -33,10 +33,52 @@ MAX_MEASURED_ROWS=100000
 MAX_HITS=100000
 MODES=('local-authorized','curated-visual-only','licensed-visual-only')
 HEX64=re.compile(r'[a-f0-9]{64}\Z')
-REVIEW_UNAVAILABLE=("Verified delivery review is not available in this build. "
-    "The editor does not yet retain a successful Telegram delivery receipt tied to the selected rendered edit, "
-    "its trial comparison, QC and reference evidence. A saved or pending edit is not proof of delivery. "
-    "I cannot honestly report a latest delivered edit's review yet.")
+REVIEW_UNAVAILABLE=("Verified delivery review is not available for this owner and bot yet. "
+    "A saved or pending edit is not proof of delivery. No latest acknowledged preview can be verified.")
+
+
+def review_report(outbox, chat, bot):
+    """Report only persisted acknowledgement for the exact owning private chat."""
+    try:
+        data=outbox.latest_receipt(chat,bot) if outbox is not None else None
+    except (OSError,ValueError,TypeError,AttributeError,sqlite3.Error):
+        return REVIEW_UNAVAILABLE
+    if data is None:
+        return REVIEW_UNAVAILABLE
+    r=data["review"]
+    def count(value):
+        return "unavailable" if value is None else str(value)
+    def flag(value):
+        return "unavailable" if value is None else ("yes" if value else "no")
+    f,m,faults,refs=r["flags"],r["counts"],r["faults"],r["references"]
+    lines=["Most recent locally recorded, Telegram-acknowledged preview (not proof it was watched)",
+        f"Message #{data['message']} · job {r['job']}",
+        f"Exact preview SHA-256: {r['preview_sha'][:16]}… · HQ master SHA-256: {r['master_sha'][:16]}…",
+        f"Selected candidate slot {r['winner']+1}; {r['trials']} completed, {count(m['failed_trials'])} failed.",
+        f"Selected master QC: black {count(faults['black'])}, frozen {count(faults['frozen'])}, "
+        f"flashcut {count(faults['flashcut'])}, soft {count(faults['soft'])}, repeat {count(faults['repeat'])}; "
+        f"story/chronology warnings {count(m['story_lost'])}.",
+        f"Measured AV length gap: {count(r['av_gap_s'])} s · over-full-scale samples: {count(m['over_full_scale'])}",
+        f"Degraded: {flag(f['degraded'])} · decoded silence: {flag(f['silent'])} · intentional silence: {flag(f['intentional_silence'])} "
+        f"· selected soundtrack verified: {flag(f['soundtrack_verified'])} · repair accepted: {flag(f['repair_accepted'])}.",
+        f"Reference evidence for this render: {count(refs['found'])} discovery results, {count(refs['read'])} metadata read, "
+        f"{count(refs['watched'])} measured matches retrieved. These are not quality votes.",
+        "These are measured master diagnostics, not independent human preference or proof of quality. "
+        "Pending uploads, older untracked sends and other channels are not counted. No media or external lookup was started."]
+    required=r.get("required_story")
+    if isinstance(required,dict):
+        extra=[]
+        if required["narrative_requested"]:
+            extra.append(f"Requested narrative anchor evidence: {required['anchors_verified']}/"
+                         f"{required['anchors_required']} verified; {required['unverified_checks']} required checks unverified."
+                         + (f" Action-point evidence {required['impulses_verified']}/{required['impulses_required']}."
+                            if required['impulses_required'] else ""))
+        if required["chronology_requested"]:
+            label={"consistent":"grounded source order verified","unverified":"unverified",
+                   "violation":"measured source-order backtracking"}[required["chronology_status"]]
+            extra.append(f"Requested chronology: {label} (not independent factual event semantics).")
+        lines[5:5]=extra
+    return "\n".join(lines)
 
 
 def owner_only(chat, cfg, allowed):

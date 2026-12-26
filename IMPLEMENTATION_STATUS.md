@@ -4,7 +4,7 @@
 
 New human-panel studies require a preregistered crossed genre/editor design; rehearsals cannot establish human preference. Compare actual held-out exports from the same authorized sources, budget and brief, not internal critic scores or view counts. See evaluation/README.md. No real panel ballots or expert preference wins are established.
 
-**Development build 9.40.0-dev.** See README.md for background startup and owner controls. The offline synthetic montage path is verified on Linux. No professional creative quality claim is supported yet.
+**Development build 10.0.0-dev.** See README.md for background startup and owner controls. The offline synthetic montage path is verified on Linux. No professional creative quality claim is supported yet.
 
 | Area | Current evidence |
 |---|---|
@@ -90,7 +90,7 @@ Fix the post-render quality check stopping with CalledProcessError in the frame 
 
 ## EditorAI 10 experiment 1 — private development branch
 
-The branch retains the 9.40 engine version and bootstrap protocol. No managed release.
+That earlier experiment retained the 9.40 engine version and bootstrap protocol; it was not a managed release.
 Both CLI and Telegram reach make_edit, competition.compete and render_candidate.
 The existing renderer already has time remapping, person masks and transition analysis.
 Keep those paths for comparisons while developing the new compositor.
@@ -224,8 +224,11 @@ only when two local model replies agree and exactly partition the heuristic
 name. Literal subjects and unavailable or conflicting responses keep their
 original search. Model agreement does not prove a name is correct.
 
-Automatic short-form output defaults to vertical. Explicit saved and per-job
-formats override it. Non-human Wikidata subjects bypass face reference checks.
+New short-form jobs and Auto fallback default to landscape 1920×1080 at 60 fps.
+Explicit saved and per-job formats override it. Auto may adopt a deliberately
+selected portrait template; ordinary reference research and learned styles
+do not set export aspect. Existing explicit portrait choices remain valid.
+Non-human Wikidata subjects bypass face reference checks.
 If a face reference is missing, the editor reports an unverified result rather
 than claiming identity. It no longer discards source clips using a cluster of
 the most frequent faces when the local model is unavailable. Subject screening
@@ -619,3 +622,99 @@ native Windows and true visual-semantic holdouts remain open.
 ## Additional numeric-only edited reference evidence
 
 A successful reviewed video-only batch measured 14 source editions. Ten with observed cuts in sampled windows enter the seed; four remain held out, not classified as unedited whole works. The current inventory is 59 distinct measured works, 39 prior verified model content descriptions, 10 adequately bounded pacing profiles, two declared cohorts over six works, and 55 potential style votes including 53 ungrouped works. New numeric-only profiles contain no model inference, audio timing, dialogue or popularity claims. The original 49 records and frozen original22 semantic benchmark are preserved.
+
+## Sole-source observed timestamp progression
+
+The narrow chronology pass now also handles a single input with three strictly increasing, observed model anchors. It does not infer factual event order inside an authored film, alter an anchor or impose progression on nonlinear briefs or mixed repeated-source timelines. The independent decoded time-marker control reproduces and fixes a three-second backwards filler move while preserving all anchor samples and timings and a clean technical render.
+
+## Boundary-aware source window eligibility
+
+An actual measured clean candidate was hidden by a coarse final scene bin
+marked solely for an exact cut after the window. The narrow fix preserves
+exact marker provenance and recovers that observed picture for the
+creative director; a matched actual interior-cut source, unknown evidence,
+bad windows, stillness and wrong identity remain excluded.
+
+## Known renderer-erased story anchors
+
+Directed source-time evidence now distinguishes an actual reader sample
+from the same sample replaced by a renderer strobe. The matched decoded
+marker test proves that previously retained payoff evidence can disappear
+entirely, and the corrected rank and repair guard no longer credit it.
+The original source clock remains recorded. Effects outside intentionally
+grounded moments are not suppressed, and visible in-tolerance neighbors
+can support the anchor. Arbitrary semantic visibility remains unverified.
+
+## Independent transition direction
+
+Camera transitions now preserve direction separately at each end of a shot;
+a downstream cut cannot overwrite the incoming half of an earlier whip.
+Paired decoded silent masters verified both screen directions and unchanged
+source times, with exact same-direction and hard/flash controls. Existing
+single-direction plans remain compatible. See BENCHMARKS.md for measured
+results and limits.
+
+## Cut-safe fast retime shutter
+
+Fast native-frame averaging stops at the latest unsupported temporal scene
+boundary rather than dissolving unrelated source pictures. Actual decoded
+constant-speed and ramp controls preserve their frame counts and native source
+times, and remove the cross-cut mixture. Continuous motion and deliberate
+rewind/stutter controls are unchanged; the existing DIS/RIFE interpolation
+routes are not modified. See BENCHMARKS.md for evidence and limitations.
+
+## Kinetic subtitle viewport
+
+Potentially oversized positioned kinetic ASS captions are now measured with
+the actual local font renderer and kept within the output canvas by minimal
+translation or proportionate reduction. Explicit words, timing, emphasis and
+safe positions remain intact. Conservative layout is retained if a bounded
+probe is unavailable. Actual silent portrait/landscape encoded controls
+recovered missing emphasized glyphs; classic caption generation is unchanged.
+See BENCHMARKS.md for measured evidence and scope.
+
+## Global visual effect clock
+
+Global layers use the actual sequential output frame clock instead of
+unquantized per-shot planned starts. Paired decoded silent masters verified
+both lingering and prematurely removed one-frame overlay errors at fractional
+joins, unchanged timed source samples and a byte-identical frame-aligned
+control. Shot-local effects and retime decisions remain unchanged. See
+BENCHMARKS.md for evidence and scope.
+
+## Local thinking-capable model response reliability
+
+Real isolated native 8B diagnostics exposed completion-budget exhaustion and
+invalid final structure, not a CUDA or encoder failure. Explicit measured
+style/story/tile schemas, useful first-token budget, bounded length retry,
+final-only parsing, preserved partial tile observations and service/content
+failure separation address those failure paths without model substitution.
+Optional title failure cannot suppress subsequent creative direction.
+See BENCHMARKS.md for actual synthetic response counts and limits. Full
+creative pipeline reachability and independent preference still require
+separate verification.
+
+## Compact native story instruction
+
+A real identical-card comparison on the installed 8B produced a validated
+final story answer only after shortening the instruction, without changing
+any image, candidate metadata, schema or independent eligibility checks.
+Hosted/fixture story request recognition accepts both historical and compact
+prefixes. The earlier native render still lost two requested source-time
+anchors before rendering; measured response validity is separate from
+retention and creative preference. See BENCHMARKS.md.
+
+## Delivered preview feedback and creative fixes
+
+Review branch review/feedback-delivery. New verified preview ratings use
+the bot, chat and acknowledged message to resolve the exact trial. Registration
+precedes upload so retries can be rated after restart. Recognized corrections
+are bounded per chat and frozen at queue admission. Existing transition
+statistics remain separate. Free-form notes do not retrain the local model.
+
+The director can show all legal ID triples on its existing retry when the
+menu has at most 16 choices. Larger menus are omitted to avoid truncation.
+The story validator remains authoritative. The timeline reserves the drop
+before secondary peaks. Short titles use duration-relative animation and
+limit foreground occlusion. Full and single-person matte requests have
+distinct cache keys.

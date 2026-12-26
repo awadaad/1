@@ -1,6 +1,7 @@
 """One speech implementation. Managed Windows builds use a private interpreter for Whisper VAD."""
 import contextlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -26,6 +27,47 @@ FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 
 
 _WHISPER = {}
+SPEECH_UNAVAILABLE = ("Speech recognition unavailable or failed for this input. "
+                      "No automatic model download attempted; speech-derived timing is unverified.")
+
+
+SPEECH_PARTIAL = "Some invalid speech timestamps were omitted; remaining timed words are retained."
+
+
+class SpeechModelUnavailable(RuntimeError):
+    pass
+
+
+def local_model_path(name):
+    """Use only a complete existing CTranslate2 model or cached snapshot.
+
+    Faster-Whisper 1.2.1 can separately fetch a fallback tokenizer even when
+    its model resolver is local-only. Require the local tokenizer before
+    constructing the model. This checks presence, not independent weight
+    provenance; explicitly provision reviewed local model files beforehand.
+    """
+    from faster_whisper import download_model
+    try:
+        path=Path(name).expanduser()
+        if not path.is_dir():
+            if path.is_absolute() or name.startswith((".","~")) or "\\" in name:
+                raise ValueError("Missing configured local speech directory")
+            # This upstream helper also resolves an existing HF cache. With
+            # local_files_only=True it must not retrieve any files online.
+            path=Path(download_model(name,local_files_only=True,use_auth_token=False))
+        path=path.resolve(strict=True)
+        def present(file):
+            return file.is_file() and file.stat().st_size>0
+        if (not path.is_dir() or not all(present(path/file) for file in
+                ("model.bin","config.json","tokenizer.json")) or
+                not any(present(file) for file in path.glob("vocabulary.*"))):
+            raise ValueError("Incomplete local model files")
+        return str(path)
+    except (OSError,ValueError,TypeError) as exc:
+        raise SpeechModelUnavailable("Approved local speech model missing or incomplete (including tokenizer); no download attempted.") from exc
+    except Exception as exc:
+        # The installed hub client can use its own LocalEntryNotFoundError.
+        raise SpeechModelUnavailable("Local speech model cache unavailable; no download attempted.") from exc
 
 
 def get_whisper(force_cpu=False):
@@ -35,18 +77,18 @@ def get_whisper(force_cpu=False):
             import ctranslate2
             if ctranslate2.get_cuda_device_count() > 0:
                 name = os.environ.get("EDITOR_GPU_MODEL", "large-v3")
-                m_ = WhisperModel(name, device="cuda", compute_type="float16")
+                m_ = WhisperModel(local_model_path(name), device="cuda", compute_type="float16",local_files_only=True)
                 list(m_.transcribe(np.zeros(16000, np.float32), beam_size=1)[0])   # missing CUDA libs only show here
                 _WHISPER["gpu"] = m_
                 log("Speech model on GPU:", name)
         except Exception as e:
-            log("GPU speech model not available, using CPU:", e)
+            log("GPU speech model not available; checking existing CPU model:", type(e).__name__)
             _WHISPER["gpu"] = None
     if not force_cpu and _WHISPER.get("gpu") is not None:
         return _WHISPER["gpu"], "cuda"
     if "cpu" not in _WHISPER:
         name = os.environ.get("EDITOR_CPU_MODEL", "small")
-        _WHISPER["cpu"] = WhisperModel(name, device="cpu", compute_type="int8")
+        _WHISPER["cpu"] = WhisperModel(local_model_path(name), device="cpu", compute_type="int8",local_files_only=True)
         log("Speech model on CPU:", name)
     return _WHISPER["cpu"], "cpu"
 
@@ -56,22 +98,85 @@ def _speech_audio(path):
     PyAV 14+ removed an argument it still passes ('metadata_errors') -> every file failed. Samples avoid that."""
     r = subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
                        capture_output=True, creationflags=NO_WIN, timeout=600)
-    return np.frombuffer(r.stdout, np.float32).copy()
+    if r.returncode or len(r.stdout)%4:
+        raise RuntimeError("Speech source decode failed or produced incomplete PCM samples")
+    audio=np.frombuffer(r.stdout,np.float32)
+    if not np.isfinite(audio).all():
+        raise ValueError("Nonfinite decoded speech samples")
+    return audio.copy()
+
+
+def _time_interval(start, end, duration):
+    """Finite source-local interval; tolerate only tiny end quantization."""
+    try:
+        if isinstance(start,bool) or isinstance(end,bool):
+            return None
+        a,b=float(start),float(end)
+    except (ValueError,TypeError,OverflowError):
+        return None
+    if not (math.isfinite(a) and math.isfinite(b) and 0 <= a < duration
+            and a <= b <= duration + .025):
+        return None
+    return (a,min(b,duration))
+
+
+def _timed_result(words, sents, language, duration):
+    """Keep independently valid rows; do not turn invalid model time into speech."""
+    if not math.isfinite(duration) or duration <= 0:
+        return ([],[],None),True
+    clean_words=[];clean_sents=[];invalid=False
+    for row in words:
+        if not isinstance(row,dict) or not isinstance(row.get("w"),str) or not row["w"].strip():
+            invalid=True;continue
+        interval=_time_interval(row.get("s"),row.get("e"),duration)
+        if interval is None:
+            invalid=True;continue
+        a,b=interval
+        e=min(duration,max(b,a+.05))  # existing minimum caption duration, within actual source
+        if e <= a:
+            invalid=True;continue
+        try:
+            prob=row.get("p",0.)
+            if isinstance(prob,bool):
+                raise ValueError("boolean probability")
+            prob=float(prob)
+            if not math.isfinite(prob) or not 0<=prob<=1:
+                raise ValueError("invalid probability")
+        except (ValueError,TypeError,OverflowError):
+            prob=0.;invalid=True
+        clean_words.append(dict(s=a,e=e,w=row["w"].strip(),p=prob))
+    for row in sents:
+        if not isinstance(row,dict) or not isinstance(row.get("text"),str) or not row["text"].strip():
+            invalid=True;continue
+        interval=_time_interval(row.get("start"),row.get("end"),duration)
+        if interval is None or interval[1]<=interval[0]:
+            invalid=True;continue
+        clean_sents.append(dict(start=interval[0],end=interval[1],text=row["text"].strip()))
+    return (clean_words,clean_sents,language if isinstance(language,str) and language.strip() else None),invalid
 
 
 def _transcribe(path, dur, progress, prompt=None, vad=True):
     try:
         model, dev = get_whisper()
     except Exception as e:
-        log("speech recognition unavailable:", e)
+        log("speech recognition unavailable:", type(e).__name__)
+        if progress:
+            progress(SPEECH_UNAVAILABLE,stage=True)
         return [], [], None
     try:
         audio = _speech_audio(path)
     except Exception as e:
-        log("could not read the audio for speech recognition:", e)
+        log("could not read the audio for speech recognition:", type(e).__name__)
+        if progress:
+            progress(SPEECH_UNAVAILABLE,stage=True)
         return [], [], None
     if len(audio) < 1600:
         return [], [], None
+    # Model times refer to decoded 16kHz mono source. A declared duration
+    # alone cannot certify samples beyond the actual decode.
+    duration=len(audio)/16000.
+    if type(dur) in (float,int) and math.isfinite(dur) and dur>0:
+        duration=min(duration,float(dur))
 
     def go(model, dev):
         o_ = dict(language=None if LANG == "auto" else LANG, word_timestamps=True, vad_filter=vad,
@@ -95,15 +200,19 @@ def _transcribe(path, dur, progress, prompt=None, vad=True):
         for s in segs:
             txt = (s.text or "").strip()
             if txt:
-                sents.append({"start": float(s.start), "end": float(s.end), "text": txt})
+                sents.append({"start": s.start, "end": s.end, "text": txt})
             for w in (s.words or []):
                 t = (w.word or "").strip()
                 if t:
-                    words.append({"s": float(w.start), "e": float(max(w.end, w.start + 0.05)), "w": t,
-                                  "p": float(getattr(w, "probability", 1.0) or 0.0)})
-            if progress and dur:
-                progress(None, frac=min(1.0, float(s.end) / dur))
-        return words, sents, info.language
+                    words.append({"s": w.start, "e": w.end, "w": t,
+                                  "p": getattr(w, "probability", 1.0) or 0.0})
+            interval=_time_interval(s.start,s.end,duration)
+            if progress and interval is not None:
+                progress(None, frac=min(1.0, interval[1]/duration))
+        result,invalid=_timed_result(words,sents,getattr(info,"language",None),duration)
+        if invalid and progress:
+            progress(SPEECH_PARTIAL if result[0] or result[1] else SPEECH_UNAVAILABLE,stage=True)
+        return result
 
     try:
         return go(model, dev)
@@ -120,9 +229,11 @@ def _transcribe(path, dur, progress, prompt=None, vad=True):
             except Cancelled:
                 raise
             except Exception as e2:
-                log("CPU transcription failed:", e2)
+                log("CPU transcription failed:", type(e2).__name__)
         else:
-            log("transcription failed:", e)     # not a GPU problem: keep using the GPU for the next files
+            log("transcription failed:", type(e).__name__)  # Keep the GPU for other inputs.
+    if progress:
+        progress(SPEECH_UNAVAILABLE,stage=True)
     return [], [], None
 
 
@@ -157,6 +268,9 @@ def isolated(exe,path,dur,progress,prompt,vad):
                 event=json.loads(line)
                 if 'result' in event:
                     result=event['result']
+                elif event in ({'notice':'speech_unavailable'},{'notice':'speech_partial'}):
+                    if progress:
+                        progress(SPEECH_UNAVAILABLE if event['notice']=='speech_unavailable' else SPEECH_PARTIAL,stage=True)
                 elif progress:
                     progress(None,frac=event['frac'])
             if child.wait() or result is None:
@@ -193,4 +307,11 @@ if __name__=='__main__':
                 raise SystemExit(step) from None
         else:
             path,dur,prompt,vad=json.loads(sys.stdin.buffer.readline())
-            send(result=_transcribe(path,dur,lambda _,frac:send(frac=frac),prompt,vad))
+            def report(text=None,frac=None,stage=False):
+                if text==SPEECH_UNAVAILABLE:
+                    send(notice='speech_unavailable')
+                elif text==SPEECH_PARTIAL:
+                    send(notice='speech_partial')
+                elif frac is not None:
+                    send(frac=frac)
+            send(result=_transcribe(path,dur,report,prompt,vad))

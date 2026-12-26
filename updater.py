@@ -25,11 +25,19 @@ LEGACY = '635399a81c5308bae1246bd36b3bf496c4dcbff1'  # pragma: allowlist secret 
 LEGACY_HASH = 'f549084ff8da28a07f48bfd59829af230d8f9c21a99ece66500b2b77d32277c5'  # pragma: allowlist secret -- verified 9.26 SHA256SUMS digest
 VERSION = re.compile(r'(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})(?:\.([1-9]\d{0,5}))?-dev',re.ASCII)
 SHA = re.compile('[0-9a-f]{40}')
+# Source Git blob limits shared by retrieval and every package verifier,
+# including the publisher and extracted pilot. Include SHA256SUMS itself.
+MAX_RELEASE_FILES = 512
+MAX_RELEASE_BYTES = 16_000_000
 REQUIRED = set('start_editor_bot.bat launch.py editor_ai.py requirements.txt windows.txt studio/__init__.py studio/runtime.py studio/competition.py studio/momentum.py studio/timing.py studio/critic.py studio/dashboard.py studio/score.py RELEASE.md README.md'.split())
 
 
 class Failure(Exception):
     pass
+
+
+class LauncherBusy(Failure):
+    """The real launcher/engine guard lock is already owned."""
 
 
 def check(ok, reason):
@@ -53,7 +61,7 @@ def filename(name):
     check(len(name)<=160 and all(re.fullmatch(r'[A-Za-z0-9_.-]+',p) and not p.endswith('.')
           and not PureWindowsPath(p).is_reserved() and p.lower()!='.git' for p in parts),
           'Unsafe release path')
-    check(name.endswith(('.md','.py','.bat','.txt','.json')) or name in ('.gitignore','.env.example','SHA256SUMS'),
+    check(name.endswith(('.md','.py','.bat','.txt','.json')) or name in ('.gitignore','.gitattributes','.env.example','SHA256SUMS'),
           'Unexpected file type')
     return name
 
@@ -75,7 +83,7 @@ def file_issue(err):
     return 'Filesystem error. Check free space, write access and file locks, then retry.'
 
 
-LAUNCHER='9.40-dev'
+LAUNCHER='10.0.1-dev'
 WINDOWS=os.name=='nt'
 
 
@@ -90,6 +98,102 @@ def announce(*parts, end='\n', flush=False):
         print(*parts, end=end, flush=flush)
     else:
         display(' '.join(map(str, parts)) + end)
+
+
+# WinGet Gyan.FFmpeg 9.1 portable package: the official community manifest
+# identifies this nested x64 directory and hashes the ZIP, not the binaries.
+# These two executable fingerprints were observed and tested on the approved
+# installation. They authorize only this exact fallback, never all FFmpeg
+# versions. The ordinary configured PATH remains the normal trusted route.
+FFMPEG_FALLBACK_PARTS=('Microsoft','WinGet','Packages',
+    'Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe','ffmpeg-9.1-full_build','bin')
+FFMPEG_FALLBACK_SHA256={
+    'ffmpeg':'3ab4a9c404504ebff6662d6a48661db952f88ee7fb7d5949a711cad7a763b2cf',  # pragma: allowlist secret -- observed executable checksum
+    'ffprobe':'ff181a5b52664aae7a9f673c3a718440706b33511e8a3e38064ff4f21f1a7bed',  # pragma: allowlist secret -- observed executable checksum
+}
+
+
+def _regular_native(path,directory=False):
+    info=path.lstat()
+    if (getattr(info,'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT or
+            not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))):
+        raise ValueError('Unexpected native program path')
+    return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+
+def recover_ffmpeg_path(environ=None):
+    """Use ordinary PATH, or recover the exact known WinGet pair in this process only.
+
+    Never crawl package caches, choose a newer unknown executable, alter system
+    settings or fetch a binary. Verify *both* expected bytes before executing
+    either version probe. A verified installed source package is not proof of
+    its publisher signature; the fallback is restricted to the observed pair.
+    """
+    env=os.environ if environ is None else environ
+    original=env.get('PATH','')
+    tools=('ffmpeg','ffprobe')
+    try:
+        if all(shutil.which(tool,path=original) for tool in tools):
+            return 'configured'
+        raw=env.get('LOCALAPPDATA')
+        if not raw:
+            return 'unavailable'
+        folder=Path(raw)
+        if not folder.is_absolute():
+            return 'unavailable'
+        _regular_native(folder,directory=True)
+        for part in FFMPEG_FALLBACK_PARTS:
+            folder=folder/part
+            _regular_native(folder,directory=True)
+        programs={tool:folder/(tool+'.exe') for tool in tools}
+        records={}
+        for tool,exe in programs.items():
+            before=_regular_native(exe)
+            if not 0<before[2]<=512*1024*1024:
+                return 'unavailable'
+            with exe.open('rb') as binary:
+                digest=hashlib.file_digest(binary,'sha256').hexdigest()
+            if digest!=FFMPEG_FALLBACK_SHA256[tool] or _regular_native(exe)!=before:
+                return 'unavailable'
+            records[tool]=before
+        # Prepend the pair atomically only after both resolve to the checked
+        # directory, rather than a stale alias, CWD executable or different
+        # tool. Windows path case/spelling can differ: use same-file identity.
+        proposed=str(folder)+(os.pathsep+original if original else '')
+        for tool,exe in programs.items():
+            resolved=shutil.which(tool,path=proposed)
+            if not resolved or not Path(resolved).samefile(exe):
+                return 'unavailable'
+        probe_env={k:v for k,v in env.items() if not k.upper().startswith(
+            ('GH_','GITHUB_','GIT_','TELEGRAM_','PYTHON','EDITOR_','SSH_'))}
+        probe_env['PATH']=proposed
+        for tool,exe in programs.items():
+            if _regular_native(exe)!=records[tool]:
+                return 'unavailable'
+            result=subprocess.run([str(exe),'-version'],cwd=folder,env=probe_env,
+                       stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+                       timeout=10,check=False,creationflags=NO_CONSOLE)
+            banner=result.stdout.splitlines()[:1] if isinstance(result.stdout,bytes) else []
+            expected=tool.encode()+b' version 9.1-full_build-www.gyan.dev'
+            if (result.returncode or not banner or
+                    not re.match(re.escape(expected)+rb'(?:\s|$)',banner[0]) or
+                    _regular_native(exe)!=records[tool]):
+                return 'unavailable'
+        env['PATH']=proposed
+        return 'recovered'
+    except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        return 'unavailable'
+
+
+def require_windows_media_tools():
+    if not WINDOWS:
+        return
+    state=recover_ffmpeg_path()
+    if state=='recovered':
+        announce('Recovered the verified installed Gyan FFmpeg 9.1 and ffprobe for this session. No new download.',flush=True)
+    elif state!='configured':
+        raise Failure('FFmpeg and ffprobe are not on PATH and the known installed package could not be verified. '
+                      'Repair the WinGet aliases or put your trusted FFmpeg bin on PATH, then retry. No editor runtime download started.')
 
 
 @contextlib.contextmanager
@@ -164,7 +268,7 @@ def console_guard():
 # snapshot file, so selecting text, Pause, Ctrl+C or closing the window only affects the viewer.
 # The supervisor only updates memory. One daemon thread owns every status file operation.
 STATUS = 'launcher-status.json'
-STATES = ('starting','running','updating','stopping','stopped','failed')
+STATES = ('starting','running','updating','recovering','stopping','stopped','failed')
 FRESH = 10
 _status = None
 
@@ -276,12 +380,13 @@ def set_title(text):
 
 
 LABELS = dict(starting='Starting', running='Running', updating='Switching versions. Queued edits finish first',
+              recovering='Version recovery controls only. No editing worker is running',
               stopping='Stopping after active and queued edits finish', stopped='EditorAI stopped',
               failed='EditorAI stopped with an error')
 
 
 def watch(path, launched=True, wait=90, grace=8, poll=1.0, linger=5, now=time.time, sleep=time.sleep,
-          title=set_title, out=None):
+          title=set_title, out=None, launched_after=None):
     """Read-only status window. It never takes the launcher lock, touches the version store,
     starts processes or contacts Telegram, so nothing done to this window can reach the bot."""
     def emit(text):
@@ -296,12 +401,13 @@ def watch(path, launched=True, wait=90, grace=8, poll=1.0, linger=5, now=time.ti
     show('Waiting for the background process to report.' if launched else
          'EditorAI is already running. Connecting to it.')
     begin = seen = now()
+    earliest = begin - 5 if launched_after is None else launched_after
     run, last, shown, net, quiet, titled = None, 0, None, None, False, None
     try:
         while True:
             snap, at = read_status(path), now()
             fresh = (snap is not None and -60 < at - snap['updated'] <= FRESH and
-                     not (launched and run is None and snap['started'] < begin - 5))
+                     not (launched and run is None and snap['started'] < earliest))
             if fresh and snap['run'] != run:
                 if run is not None:
                     show('A new background process took over.')
@@ -326,7 +432,7 @@ def watch(path, launched=True, wait=90, grace=8, poll=1.0, linger=5, now=time.ti
                         show(text)
                 if (snap['state'], snap['summary']) != shown:
                     shown = snap['state'], snap['summary']
-                    extra = ' · ' + snap['summary'] if snap['state'] == 'running' and snap['summary'] else ''
+                    extra = ' · ' + snap['summary'] if snap['state'] in ('running','recovering') and snap['summary'] else ''
                     if snap['state'] != 'starting':
                         show(LABELS[snap['state']] + extra)
                 if snap['net'] is not None and snap['net'] != net:
@@ -377,12 +483,13 @@ def supervisor_running(root):
 def show_or_start(profile, start):
     """Show the running supervisor, or start one and show it. None if start() declined."""
     path = status_path(profile)
+    launched_after = time.time()
     if supervisor_running(path.parent):
         return watch(path, launched=False)
-    with contextlib.suppress(OSError, Failure):
-        safe(path).unlink(missing_ok=True)
+    # Another launcher can claim the lock between inspection and startup.
+    # Never unlink its status. A new viewer ignores earlier run timestamps.
     if start():
-        return watch(path)
+        return watch(path, launched_after=launched_after)
 
 
 @contextlib.contextmanager
@@ -513,7 +620,7 @@ class Github:
             git('fetch','-q','--no-tags','--depth=1',URL,sha)
             check(git('rev-parse','FETCH_HEAD^{commit}').decode().strip()==sha,'Commit mismatch')
             entries=git('ls-tree','-rlz',sha).split(b'\0')[:-1]
-            check(0<len(entries)<=256,'Invalid tree size')
+            check(0<len(entries)<=MAX_RELEASE_FILES,'Invalid tree size')
             files={}
             total=0
             for line in entries:
@@ -522,7 +629,7 @@ class Github:
                 mode,kind,oid,size=meta.split()
                 check(mode==b'100644' and kind==b'blob','Non-regular Git entry blocked')
                 total+=int(size)
-                check(total<=16000000 and name not in files,'Oversized or duplicate release')
+                check(total<=MAX_RELEASE_BYTES and name not in files,'Oversized or duplicate release')
                 files[name]=git('cat-file','blob',oid.decode())
             return files
 
@@ -530,6 +637,8 @@ class Github:
 def verify(files,version,sha):
     number(version)
     check(SHA.fullmatch(sha),'Invalid SHA')
+    check(0<len(files)<=MAX_RELEASE_FILES,'Invalid tree size')
+    check(sum(map(len,files.values()))<=MAX_RELEASE_BYTES,'Oversized release')
     names={filename(n).lower() for n in files}
     check(len(names)==len(files) and REQUIRED|{'SHA256SUMS'}<=files.keys(),'Incomplete or colliding release')
     manifest=files['SHA256SUMS']
@@ -539,7 +648,19 @@ def verify(files,version,sha):
         digest,sep,name=line.partition('  ')
         check(sep and name not in expected,'Invalid checksum record')
         expected[name]=digest
-    check(expected==actual,'Release manifest mismatch')
+    if expected!=actual:
+        changed=sorted(n for n in actual.keys() | expected.keys() if actual.get(n)!=expected.get(n))
+        drift=[]
+        for n in changed:
+            if n not in actual or n not in expected:
+                continue
+            lf=files[n].replace(b'\r\n',b'\n')
+            if any(hashlib.sha256(v).hexdigest()==expected[n] for v in (lf,lf.replace(b'\n',b'\r\n'))):
+                drift.append(n)
+        sample=', '.join(n[:100] for n in changed[:5])
+        detail=f'{len(drift)} file(s) have CRLF/LF line-ending drift. ' if drift else ''
+        raise Failure(f'Release manifest mismatch in {len(changed)} file(s): {sample}. {detail}'
+                      'Extract the complete ZIP into a new folder. Keep your existing data folder.')
     fingerprint=hashlib.sha256(manifest).hexdigest()
     if version=='9.26-dev':
         check(sha==LEGACY and fingerprint==LEGACY_HASH,'Unrecognized legacy release')
@@ -573,7 +694,7 @@ def locked(root):
                 import fcntl
                 fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except OSError:
-            raise Failure('Editor or updater already running. Wait for it to exit.') from None
+            raise LauncherBusy('Editor or updater already running. Wait for it to exit.') from None
         try:
             yield
         finally:
@@ -743,6 +864,7 @@ def manage(action,version,source,root,data,activate=None):
     check(state['schema']==1 and (not marker.exists() or marker.read_text().strip()=='1'),
           'Incompatible user data schema. No switch or launch performed.')
     installed=state['installed']
+    initially_installed=set(installed)
     active=state['active']
     selection=state['selected']
     available={}
@@ -757,7 +879,7 @@ def manage(action,version,source,root,data,activate=None):
         except (OSError,ValueError,TypeError,KeyError,AttributeError):
             announce('Release lookup failed. Check the connection and GitHub response. Using local builds only.')
     def show():
-        announce('Active:',state['active'] or 'none',' Selected:',state['selected'],
+        announce('Saved active:' if action=='status' else 'Active:',state['active'] or 'none',' Selected:',state['selected'],
               ' Previous:',state['previous'] or 'none')
         announce('Available:',', '.join(sorted(set(available)|set(installed),key=number,reverse=True)) or 'none',
               '' if online else '(cached list)')
@@ -781,6 +903,12 @@ def manage(action,version,source,root,data,activate=None):
     else:
         candidates=[selection]
     target=active
+    started=None
+    # Automatic startup may advance through the bounded candidate list even if
+    # a package passed disposable health checks but cannot initialize its real
+    # worker. Only a conclusively reaped PRE-accept child permits that retry.
+    # Interactive version switches and pinned starts keep their old semantics.
+    retry_cold=action=='run' and selection=='auto' and activate is not None
     for v in candidates:
         try:
             if v in installed:
@@ -794,15 +922,33 @@ def manage(action,version,source,root,data,activate=None):
             else:
                 check(v in available,'Version is not installed or available')
                 record=prepare(root,source,v,available[v],installed)
+            if retry_cold:
+                slot=local(root,record)  # Verify again after any health/provisioning work.
             installed[v]=record
-            target=v
-            break
         except (Failure,OSError,KeyError,ValueError,TypeError) as error:
             reason=str(error) if isinstance(error,Failure) else (
                 file_issue(error) if isinstance(error,OSError) else 'Invalid release metadata.')
             announce('Cannot activate',v,reason)
             if selection!='auto':
                 raise Failure('Pinned version unavailable. Selection unchanged.') from None
+            continue
+        if retry_cold:
+            try:
+                with phase(7,v,'Launch editor and wait for readiness'):
+                    activate(slot,v,record=tuple(record))
+                    # If the child has started, any source re-verification
+                    # failure is NOT a retryable cold-start failure. Let the
+                    # supervisor restore the saved engine or fail closed.
+                    local(root,record)
+            except WorkerColdStartFailure as error:
+                announce('Cannot activate',v,str(error),'Trying another eligible build.')
+                # Record only the checked package, not activation. Retain the
+                # local cache if a later candidate successfully starts so the
+                # next startup doesn't repeat its full dependency download.
+                continue
+            started=v
+        target=v
+        break
     if not target:
         if not online:
             raise Failure('No verified local installation. Resolve the release lookup issue above and retry.')
@@ -812,20 +958,22 @@ def manage(action,version,source,root,data,activate=None):
     if action=='auto' and (not online or not available or candidates and target==active):
         raise Failure('Update check failed. Selection unchanged.')
     check(installed[target][0]==target,'Cached version mismatch')
-    if active==target and selection=='auto':
-        with phase(3,target,'Verify installed source'):
+    if started!=target:
+        if active==target and selection=='auto':
+            with phase(3,target,'Verify installed source'):
+                slot=local(root,installed[target])
+        else:
             slot=local(root,installed[target])
-    else:
-        slot=local(root,installed[target])
-    if active==target and selection=='auto' and action!='doctor':
-        announce('Local fallback. Keeping' if not online or candidates else 'Up to date. Keeping',active,flush=True)
-    if activate:
-        with phase(7,target,'Launch editor and wait for readiness'):
-            activate(slot,target)
-            local(root,installed[target])
+        if active==target and selection=='auto' and action!='doctor':
+            announce('Local fallback. Keeping' if not online or candidates else 'Up to date. Keeping',active,flush=True)
+        if activate:
+            with phase(7,target,'Launch editor and wait for readiness'):
+                activate(slot,target,record=tuple(installed[target]))
+                local(root,installed[target])
     if active!=target:
         state.update(active=target,previous=active)
-    if active!=target or state['selected']!=selection:
+    if (active!=target or state['selected']!=selection or
+            (retry_cold and set(installed)!=initially_installed)):
         state['selected']=selection
         save(path,state)
     show()
@@ -837,27 +985,32 @@ def manage(action,version,source,root,data,activate=None):
     return state
 
 
-def main(argv=None,source=None,home=None):
-    argv=sys.argv[1:] if argv is None else argv
-    if len(argv)>1 or (argv and argv[0] not in ('run','setup','doctor','status')):
-        announce('Use setup, run, status or doctor. Version changes are available only in Telegram.')
-        return 1
-    action=argv[0] if argv else 'run'
+def _launch_paths(home=None):
+    check(sys.version_info[:2]==(3,12),'Python 3.12 required')
+    home=Path(home or os.getenv('LOCALAPPDATA') or Path.home()).resolve()
+    data=Path(os.getenv('EDITOR_DATA') or home/'EditorAI').resolve()
+    root=safe(home/'EditorAI-versions')
+    check(not data.is_relative_to(root) and not root.is_relative_to(data),'Keep data and versions separate')
+    return root,data
+
+
+def _main_locked(action,source,root,data):
+    """Shared CLI/background work. Caller owns the real launcher lock."""
+    if action in ('run','doctor'):
+        require_windows_media_tools()
+    if action in ('doctor','status'):
+        manage(action,None,source or Github(),root,data)
+        return 0
+    with locked(safe(root/'engine-guard')):
+        pass
+    if action=='setup':
+        return setup(root,data)
+    return serve(root,data,source or Github())
+
+
+def _main_result(invoke):
     try:
-        check(sys.version_info[:2]==(3,12),'Python 3.12 required')
-        home=Path(home or os.getenv('LOCALAPPDATA') or Path.home()).resolve()
-        data=Path(os.getenv('EDITOR_DATA') or home/'EditorAI').resolve()
-        root=safe(home/'EditorAI-versions')
-        check(not data.is_relative_to(root) and not root.is_relative_to(data),'Keep data and versions separate')
-        with locked(root):
-            if action in ('doctor','status'):
-                manage(action,None,source or Github(),root,data)
-                return 0
-            with locked(safe(root/'engine-guard')):
-                pass
-            if action=='setup':
-                return setup(root,data)
-            return serve(root,data,source or Github())
+        return invoke()
     except Failure as err:
         announce(err)
     except KeyboardInterrupt:
@@ -867,6 +1020,19 @@ def main(argv=None,source=None,home=None):
     except (ValueError,TypeError,KeyError,EOFError,IndexError) as err:
         announce('Could not verify local installation:',type(err).__name__)
     return 1
+
+
+def main(argv=None,source=None,home=None):
+    argv=sys.argv[1:] if argv is None else argv
+    if len(argv)>1 or (argv and argv[0] not in ('run','setup','doctor','status')):
+        announce('Use setup, run, status or doctor. Version changes are available only in Telegram.')
+        return 1
+    action=argv[0] if argv else 'run'
+    def invoke():
+        root,data=_launch_paths(home)
+        with locked(root):
+            return _main_locked(action,source,root,data)
+    return _main_result(invoke)
 
 
 # The supervisor owns the sole Telegram poll and the repository client.
@@ -901,11 +1067,11 @@ class Telegram:
         self.bot=int(token.split(':')[0])
         self.client=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
 
-    def call(self,method,**payload):
+    def call(self,method,*,request_timeout=35,**payload):
         req=urllib.request.Request('https://api.telegram.org/bot'+self.token+'/'+method,
             json.dumps(payload).encode(),{'Content-Type':'application/json'})
         try:
-            with self.client.open(req,timeout=35) as res:
+            with self.client.open(req,timeout=request_timeout) as res:
                 result=json.load(res)
                 if result.get('ok'):
                     return result['result']
@@ -936,7 +1102,8 @@ def private_sender(msg):
     if (type(uid) is int and uid>0 and sender.get('is_bot') is False and
             chat.get('type')=='private' and chat.get('id')==uid and
             not any(k in msg for k in ('forward_origin','forward_date','forward_from','sender_chat',
-                     'via_bot','business_connection_id','edit_date','document','caption','photo','video','audio'))):
+                     'forward_sender_name','via_bot','business_connection_id','edit_date','document','caption','photo',
+                     'video','audio','voice','animation','sticker','video_note'))):
         return uid
 
 
@@ -991,6 +1158,10 @@ class WorkerUnavailable(Failure):
     """Private pipe ended or returned invalid protocol data."""
 
 
+class WorkerColdStartFailure(Failure):
+    """The unaccepted worker was conclusively reaped before recovery began."""
+
+
 class Engine:
     """One child, with an inherited private pipe and a fixed acknowledgement protocol."""
     def __init__(self,slot,data,token,owner):
@@ -1028,7 +1199,7 @@ class Engine:
             if not seen.wait(self.COLD_START_SECONDS):
                 raise Failure('Editor worker cold start timed out before recovery. Check the native runtime and retry.')
             check(reply==[b'initialized\n'],'Editor worker initialization failed. Check dependencies and pairing.')
-        except (OSError,Failure,KeyboardInterrupt):
+        except (OSError,Failure,KeyboardInterrupt) as error:
             # The bridge is parked before job recovery and cannot run a job or
             # delivery until the supervisor grants the private start message.
             self.p.kill()
@@ -1038,7 +1209,14 @@ class Engine:
             if reader is not None and reader.ident is not None:
                 reader.join()
             self.p.stdout.close()
-            raise
+            if isinstance(error,KeyboardInterrupt):
+                raise
+            reason=str(error) if isinstance(error,Failure) else (
+                'Editor worker initialization failed. '+file_issue(error))
+            # Only mark a cold failure after the child has been killed and
+            # reaped and the private pipe closed; never classify a live or
+            # accepted worker as safe to retry during automatic startup.
+            raise WorkerColdStartFailure(reason) from None
         reader.join()
         # This second acknowledgement is normal operational readiness; restored
         # jobs may now exist, so the cold-start deadline no longer applies.
@@ -1087,6 +1265,8 @@ class Control:
         self.owner=info['owner']
         self.engine=self.slot=self.challenge=None
         self.drain_target=None
+        self.recovering=False
+        self.recovery_summary=''
 
     def send(self,text):
         self.api.send(self.owner,text)
@@ -1122,15 +1302,43 @@ class Control:
         finally:
             self.drain_target=None
 
-    def activate(self,slot,version,*,responsive=True):
+    def activate(self,slot,version,*,record,responsive=True):
+        # Bind the original checked record, not a fresh digest computed from
+        # files after the (possibly long) wait for the editing queue. A changed
+        # but self-consistent manifest is still not the selected release.
+        expected=tuple(record)
+        def verified_slot():
+            try:
+                check(len(expected)==3 and expected[0]==version and expected[1]==slot.name,
+                      'Selected installation record mismatch')
+                current=local(self.root,expected)
+                check(current.samefile(slot),'Selected installation directory changed')
+                return current
+            except (Failure,OSError,ValueError,TypeError,KeyError,AttributeError):
+                raise Failure('Candidate source verification failed before launch. Selection unchanged.') from None
         if self.engine and slot==self.slot:
+            verified_slot()
+            # Mode-only changes to the current slot still need a live worker
+            # acknowledgement. A busy reply is valid: no replacement or drain
+            # is required. A truthy Engine object can outlive its child process.
+            try:
+                self.engine.idle()
+            except WorkerUnavailable:
+                self.close()  # clear/reap before restoring the saved selection
+                raise
             return
         if self.engine:
             if responsive:
                 self.wait_idle(version)
+            # Recheck after the last idle acknowledgement, before closing a
+            # working editor. Do not stop it for a now-invalid candidate.
+            slot=verified_slot()
             # No further normal updates go to this worker after its private
             # idle response, so normal EOF drain cannot race queued admissions.
             self.close()
+        # Close may wait for process termination. Check again at the actual
+        # launch boundary. Keep the existing post-start recheck as well.
+        slot=verified_slot()
         self.engine=Engine(slot,self.data,self.api.token,self.owner)
         self.slot=slot
 
@@ -1151,15 +1359,97 @@ class Control:
             if active and (not self.engine or self.slot.name!=state['installed'][active][1]):
                 slot=local(self.root,state['installed'][active])
                 with phase(7,active,'Local fallback to saved editor'):
-                    self.activate(slot,active,responsive=False)
+                    self.activate(slot,active,record=tuple(state['installed'][active]),responsive=False)
             if action=='run' and self.engine:
                 announce('Update unavailable. Running the verified saved selection.')
                 return state
             raise
 
+    def enter_pinned_recovery(self):
+        """Owner controls only when the saved pin cannot run, not an activation."""
+        # Fixed source pilots do not manage release choices or recovery pins.
+        if type(self) is not Control or self.engine is not None:
+            return False
+        try:
+            state=json.loads(safe(self.root/'selection.json').read_text(encoding='utf8'))
+            validate_selection(state)
+            marker=safe(self.data/'editor-schema.txt')
+            check(state['data']==str(self.data) and state['schema']==1 and
+                  (not marker.exists() or marker.read_text().strip()=='1'),'Incompatible saved data.')
+            pin=state['selected'];previous=state['previous']
+            check(pin!='auto' and previous and previous!=pin,'No distinct saved rollback build.')
+            check(type(self.owner) is int and self.owner>0 and self.info.get('owner')==self.owner and
+                  type(self.api.bot) is int and self.info.get('bot')==self.api.bot,'Invalid paired owner or bot.')
+            config=safe(safe(self.data/'.editor_cache')/'config.json')
+            cfg=json.loads(config.read_text(encoding='utf8'))
+            check(type(cfg.get('owner')) is int and type(cfg.get('owner_chat')) is int and
+                  cfg['owner']==cfg['owner_chat']==self.owner,'Paired editor owner differs.')
+            # Reuse the normal verified, disposable health check; never start
+            # the previous worker or mutate selection while entering recovery.
+            record=state['installed'][previous]
+            slot=local(self.root,record)
+            with phase(6,previous,'Check saved rollback build for recovery controls'):
+                health(slot)
+                local(self.root,record)
+            me=self.api.call('getMe',request_timeout=10)
+            check(type(me.get('id')) is int and me['id']==self.api.bot,'Cannot verify paired Telegram bot.')
+        except (Failure,OSError,ValueError,TypeError,KeyError,AttributeError):
+            return False
+        self.recovering=True
+        self.challenge=None
+        self.recovery_summary='Saved pin '+pin+' unavailable; verified rollback candidate '+previous
+        publish(state='recovering',summary=self.recovery_summary,net=True)
+        announce('No editing worker. '+self.recovery_summary+'. Use Telegram /versions for owner recovery controls.')
+        self.send('No editing worker is running. Your saved pin '+pin+' could not start; it is unchanged. '+
+                  'The previous build '+previous+' passed its local checks but has not started. '+
+                  'Send /versions for confirmed /rollback, /pin or /latest choices. Saved jobs stay queued. '+
+                  'New edit requests are not accepted until an editor starts; resend them afterwards.')
+        return True
+
     def describe(self,state):
+        if self.recovering and self.engine is None:
+            return ('No editing worker running | saved pin '+state['selected']+
+                    ' | previous '+(state['previous'] or 'none'))
         return ('Active '+state['active']+' | mode '+state['selected']+
                 ' | previous '+(state['previous'] or 'none'))
+
+    def owner_recovery_update(self,update):
+        """Identify the paired owner's private message or callback, including media."""
+        msg=update.get('message') or {}
+        callback=update.get('callback_query') or {}
+        if msg:
+            sender=msg.get('from') or {};chat=msg.get('chat') or {}
+        elif callback:
+            sender=callback.get('from') or {};chat=(callback.get('message') or {}).get('chat') or {}
+        else:
+            return False
+        uid=sender.get('id');cid=chat.get('id')
+        return (type(uid) is int and type(cid) is int and uid==cid==self.owner and
+                sender.get('is_bot') is False and chat.get('type')=='private')
+
+    def recovery_notice(self,msg):
+        """Confirm owner notice before consuming an update with no editor to admit it."""
+        text=(msg.get('text') or '').strip().lower()
+        if private_sender(msg)==self.owner and text in ('/status','/help','/diagnostics'):
+            notice='No editing worker is running. Saved jobs stay queued. Send /versions to select a verified version.'
+        else:
+            notice=('No editing worker is running. Your request was not accepted or queued. '
+                    'Saved jobs stay queued; please resend this request and any attachments after activating a version with /versions.')
+        try:
+            result=self.api.call('sendMessage',request_timeout=10,chat_id=self.owner,text=notice)
+            chat=result.get('chat') or {}
+            message=result.get('message_id')
+            if (type(chat.get('id')) is int and chat['id']==self.owner and chat.get('type')=='private' and
+                    type(message) is int and 0<message<2**63):
+                return True
+        except Failure as err:
+            if not str(err).startswith('Telegram unavailable'):
+                raise
+        except (OSError,TypeError,ValueError,AttributeError):
+            pass
+        announce('Recovery notice not confirmed. The Telegram update remains unacknowledged; retrying.')
+        time.sleep(3)
+        return False
 
     def normalize_owner_command(self,msg):
         """Accept Telegram's addressed commands only for our verified bot."""
@@ -1169,6 +1459,9 @@ class Control:
         if not parts:
             return None
         command,separator,name=parts[0].lower().partition('@')
+        if not re.fullmatch(r'/[a-z0-9_]{1,32}',command):
+            self.send('Invalid command. Send /help for valid commands.')
+            return None
         if separator:
             if not re.fullmatch(r'[a-z0-9_]{5,32}',name):
                 self.send('Invalid bot name in command. Send '+command+' without @.')
@@ -1225,25 +1518,44 @@ class Control:
             self.send('Invalid or expired request. Send /versions for a new code.')
             return
         self.challenge=None
-        self.send('Checking this request. Any queued edits will finish before switching.')
-        publish(state='updating')
+        if self.recovering and not self.engine:
+            self.send('Checking this recovery request. Saved jobs remain pending until a verified editor starts.')
+            publish(state='recovering',summary='Checking confirmed version; no editing worker yet')
+        else:
+            self.send('Checking this request. Any queued edits will finish before switching.')
+            publish(state='updating')
         try:
             result=self.switch(action,parts[1] if action=='pin' else None)
+            check(self.engine is not None,'No editor worker started.')
         except (Failure,OSError,ValueError,TypeError,KeyError) as err:
             if not self.engine:
+                if self.recovering:
+                    publish(state='recovering',summary=self.recovery_summary)
+                    self.send('Change failed. No editing worker started; the saved selection is unchanged. '
+                              'Send /versions for a new code, or /stopbot to stop recovery controls.')
+                    return
                 self.send('Activation failed. Check the launcher diagnostics before restarting.')
                 raise
-            publish(state='running')
+            was_recovering=self.recovering
+            self.recovering=False
+            if was_recovering:
+                publish(state='running',summary='Verified saved editor restored; send /versions')
+            else:
+                publish(state='running')
             # Announce only stable reason text; exception details may contain
             # local paths, private credentials or untrusted service responses.
             known=('No previous verified build','Update check failed. Selection unchanged.',
                    'Pinned version unavailable. Selection unchanged.',
-                   'Worker queue could not be verified. No version switch performed.')
+                   'Worker queue could not be verified. No version switch performed.',
+                   'Editor worker unavailable during queue inspection.',
+                   'Worker exited unexpectedly. Version change stopped.',
+                   'Candidate source verification failed before launch. Selection unchanged.')
             reason=str(err) if isinstance(err,Failure) and str(err) in known else (
                 file_issue(err) if isinstance(err,OSError) else 'Check the launcher status for the failed stage.')
             self.send('Change failed. The saved version remains active. '+reason+' Send /versions to try again.'+
                       (' New Windows installs need 9.30-dev or newer.' if os.name=='nt' else ''))
             return
+        self.recovering=False
         publish(state='running',summary=self.describe(result))
         self.send('Verified. '+self.describe(result))
 
@@ -1261,7 +1573,17 @@ class Control:
         text=msg.get('text') or msg.get('caption') or ''
         # All process/version controls belong to the supervisor. Never forward
         # addressed, malformed, non-owner or media-caption variants to an engine.
-        if re.match(r'^/(versions?|pin|rollback|latest|stopbot)(?:\s|@|$)',text.strip(),re.I|re.ASCII):
+        version_command=bool(re.match(r'^/(versions?|pin|rollback|latest|stopbot)(?:\s|@|$)',text.strip(),re.I|re.ASCII))
+        if self.recovering and not self.engine and not (version_command and private_sender(msg)==self.owner and msg.get('text')):
+            # Media captions and forwarded commands cannot activate versions.
+            # No engine exists to admit owner updates. A confirmed explicit
+            # notice is required before acknowledging any such update; never
+            # claim a job was queued or accept an unverified upload.
+            if self.owner_recovery_update(update) and not self.recovery_notice(msg):
+                return 'retry'  # do not advance or consume a later update in this batch
+            advance()
+            return
+        if version_command:
             advance()
             command=self.normalize_owner_command(msg)
             if command is None:
@@ -1275,10 +1597,29 @@ class Control:
                 if command!='/stopbot':
                     self.send('Use /stopbot without arguments to finish current and queued edits, then stop.')
                     return
-                self.send('Stopping after active and queued edits finish.')
+                self.send('Stopping recovery controls. Saved jobs remain queued.' if self.recovering and not self.engine else
+                          'Stopping after active and queued edits finish.')
                 return 'stop'
             self.controls(dict(msg,text=command))
             return
+        # No addressed ordinary command may bypass verified username routing
+        # into old workers that blindly strip @suffix. Preserve original media
+        # and brief handling for messages without an addressed command token.
+        if re.match(r'^/[^\s@]+@',text.strip()):
+            if not msg.get('text'):
+                sender=msg.get('from') or {};chat=msg.get('chat') or {}
+                if (sender.get('id')==self.owner and sender.get('is_bot') is False and
+                        chat.get('id')==self.owner and chat.get('type')=='private'):
+                    self.send('Addressed commands must be separate text messages. Resend the upload or album with an edit caption.')
+                advance()
+                return
+            command=self.normalize_owner_command(msg)
+            if command is None:
+                advance()
+                return
+            # Normalize only verified plain owner text; keep the original
+            # update ID for durable job admission and all other fields intact.
+            update=dict(update,message=dict(msg,text=command))
         if msg or update.get('callback_query'):
             self.engine.exchange({'updates':[update]})
         advance()
@@ -1293,7 +1634,7 @@ class Control:
             publish(net=False)
             time.sleep(5)
             updates=[]
-        if not updates:
+        if not updates and self.engine:
             self.engine.exchange({'updates':[]})
         return updates
 
@@ -1302,15 +1643,25 @@ class Control:
             if os.environ.get('EDITOR_LAUNCHER_VERSION')==LAUNCHER:
                 self.send(f'EditorAI launcher {LAUNCHER} · running in the background. Closing its status window '
                           'does not stop it. Checking updates and starting the editor…')
-            state=self.switch('run')
-            publish(state='running',summary=self.describe(state))
-            self.send(self.describe(state)+'\nOwner controls: /versions · /diagnostics · /stopbot')
+            try:
+                state=self.switch('run')
+            except (Failure,OSError,ValueError,TypeError,KeyError):
+                if not self.enter_pinned_recovery():
+                    raise
+            else:
+                publish(state='running',summary=self.describe(state))
+                self.send(self.describe(state)+'\nOwner controls: /versions · /diagnostics · /stopbot · /help (also works if the menu is outdated)')
             while True:
                 for update in self.poll_updates():
-                    if self.dispatch(update)=='stop':
-                        publish(state='stopping')
+                    result=self.dispatch(update)
+                    if result=='retry':
+                        break
+                    if result=='stop':
+                        recovering=self.recovering and not self.engine
+                        if not recovering:publish(state='stopping')
                         self.close()
-                        self.send(f'EditorAI stopped. Double-click {self.restart} to start it again.')
+                        self.send(('EditorAI recovery controls stopped. Saved jobs remain queued. ' if recovering else 'EditorAI stopped. ')+
+                                  f'Double-click {self.restart} to start it again.')
                         return 0
         finally:
             self.close()
@@ -1362,24 +1713,44 @@ def background():
         return 1
     os.environ['EDITOR_LAUNCHER_VERSION']=LAUNCHER
     recent=[]
-    feed=StatusFeed(status_path())
-    def record(line):
-        recent.append(line.strip())
-        del recent[:-6]
-        feed.record(line)
-    global _display, _status
-    _display, _status = record, feed
-    feed.start()
     result=1
+    global _display, _status
     try:
-        try:
-            result=main([])
-        except Exception as exc:
-            record('Launcher stopped: '+type(exc).__name__)
-            result=1
-    finally:
-        _display=_status=None
-        feed.close('failed' if result else 'stopped')
+        profile=Path(os.getenv('LOCALAPPDATA') or Path.home()).resolve()
+        root=safe(profile/'EditorAI-versions')
+        # Only the actual launcher-lock owner may publish the shared status.
+        # A concurrent consent/spawn can arrive after the viewer's preflight.
+        # A losing process must not replace the live owner's status or open
+        # an error dialog for an otherwise healthy editor.
+        with locked(root):
+            feed=StatusFeed(root/STATUS)
+            def record(line):
+                recent.append(line.strip())
+                del recent[:-6]
+                feed.record(line)
+            _display, _status = record, feed
+            try:
+                feed.start()
+                def invoke():
+                    checked_root,data=_launch_paths(profile)
+                    check(checked_root==root,'Launcher installation directory changed.')
+                    return _main_locked('run',None,root,data)
+                try:
+                    result=_main_result(invoke)
+                except Exception as exc:
+                    record('Launcher stopped: '+type(exc).__name__)
+                    result=1
+            finally:
+                _display=_status=None
+                feed.close('failed' if result else 'stopped')
+    except LauncherBusy:
+        return 0  # There is another real lock owner; the viewer can follow it.
+    except Failure as exc:
+        recent.append(str(exc));result=1
+    except OSError as exc:
+        recent.append(file_issue(exc));result=1
+    except Exception as exc:
+        recent.append('Launcher stopped: '+type(exc).__name__);result=1
     if result:
         import ctypes
         ctypes.windll.user32.MessageBoxW(None,'\n'.join(recent)[-1600:] or 'Launch failed.',

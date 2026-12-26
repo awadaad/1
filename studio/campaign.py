@@ -1,0 +1,257 @@
+"""Owner-approved ad copy, shot direction and a resolution-independent closing lockup."""
+import json
+import math
+from pathlib import Path
+import re
+import unicodedata
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from . import edit_styles
+
+CATEGORIES=('product','technology','fashion','car','gym','performance','football','basketball','dance','other')
+ROLES=('detail','action','signature','hero','wide','reaction','proof','reveal')
+FIELDS={'brand':34,'product':54,'tagline':65,'cta':40}
+
+
+def _regular(path):
+    return not path.is_symlink() and not getattr(path,'is_junction',lambda:False)()
+
+
+def collection(root, subject, video_ext):
+    """Match the exact name by enumeration. Chat text is never used as a path."""
+    root=Path(root)
+    if not root.is_dir():
+        return [],None
+    key=subject.strip().casefold()
+    rows=[p for p in root.iterdir() if _regular(p)]
+    folders=[p for p in rows if p.name.casefold()==key and p.is_dir()]
+    if len(folders)>1:
+        raise ValueError('Two input folders have this name. Rename one and retry.')
+    base=folders[0] if folders else None
+    files=[p for p in (base.iterdir() if base else rows)
+           if (base or p.stem.casefold()==key) and p.suffix.lower() in video_ext and _regular(p) and p.is_file()]
+    files.sort(key=lambda p:p.name.casefold())
+    if base and not files:
+        raise ValueError('The matching input folder contains no usable videos. Add a video and retry.')
+    if len(files)>80:
+        raise ValueError('Keep up to 80 selected videos in one subject folder.')
+    pack=read_brand(base/'brand.json') if base else None
+    return files,pack
+
+
+def read_brand(path):
+    path=Path(path)
+    if not _regular(path):
+        raise ValueError('Use a regular brand.json file inside the subject folder.')
+    if not path.exists():
+        return None
+    try:
+        if not path.is_file() or path.stat().st_size>32768:
+            raise ValueError()
+        raw=json.loads(path.read_text(encoding='utf-8-sig'))
+    except (OSError,ValueError) as err:
+        raise ValueError('Could not read brand.json. Use UTF-8 JSON up to 32 KB.') from err
+    return validate(raw)
+
+
+def validate(raw):
+    if not isinstance(raw,dict) or not raw.get('brand'):
+        raise ValueError('Include a brand name in brand.json.')
+    unknown=set(raw)-set(FIELDS)-{'category','accent','style','shots','length'}
+    if unknown:
+        raise ValueError('Unsupported field in brand.json: '+str(sorted(unknown)[0])[:50])
+    out={}
+    for key,limit in FIELDS.items():
+        text=raw.get(key,'')
+        if (not isinstance(text,str) or len(text.strip())>limit or
+            any(unicodedata.category(c) in ('Cc','Cs') for c in text)):
+            raise ValueError(f'Use one line of up to {limit} characters for {key}.')
+        if text.strip():out[key]=text.strip()
+    if not out.get('brand'):
+        raise ValueError('The brand name cannot be blank.')
+    out['category']=raw.get('category','product')
+    if out['category'] not in CATEGORIES:raise ValueError('Unknown campaign category.')
+    accent=raw.get('accent','#D7BA83')
+    if not isinstance(accent,str) or not re.fullmatch('#[0-9a-fA-F]{6}',accent):
+        raise ValueError('Use a six-digit hex color for accent, e.g. #D7BA83.')
+    out['accent']=accent
+    if 'style' in raw:
+        out['style']=edit_styles.resolve_archetype_name(raw['style'])
+        if not out['style']:raise ValueError('Unknown campaign style.')
+    if 'length' in raw:
+        if type(raw['length'])!=int or not 5<=raw['length']<=180:raise ValueError('Use 5 to 180 seconds for campaign length.')
+        out['length']=raw['length']
+    roles=raw.get('shots',{})
+    if not isinstance(roles,dict) or len(roles)>80 or any(
+        not isinstance(k,str) or not k or len(k)>255 or re.search(r'[/\\:]',k) or v not in ROLES for k,v in roles.items()):
+        raise ValueError('Use shot filenames and known roles in brand.json.')
+    out['shots']={k.casefold():v for k,v in roles.items()}
+    if len(out['shots'])!=len(roles):raise ValueError('Duplicate shot name in brand.json.')
+    return out
+
+
+def configure(options, pack):
+    """Owner-approved style is a default. Explicit requests always win."""
+    opts=dict(options)
+    opts['_campaign']=validate(pack)
+    if not any(opts.get(k) for k in ('style_archetype','intent','preset','style_profile','template')):
+        desired=pack.get('style')
+        if desired:
+            preset=edit_styles.get_blueprint(desired)['legacy_preset']
+            if preset not in (opts.get('excluded_presets') or ()):
+                opts.update(style_archetype=desired,preset=preset)
+    if not opts.get('length_set') and 'length' in pack:
+        opts['length']=pack['length']
+    opts.setdefault('mode','montage')
+    return opts
+
+
+def classify(path, pack):
+    name=Path(path).name.casefold()
+    if name in pack.get('shots',{}):return pack['shots'][name]
+    words=set(re.findall('[a-z]+',Path(name).stem))
+    for role,labels in (
+        ('signature','signature logo mark badge label brand lettering'),
+        ('hero','face hero packshot front beauty'),
+        ('reveal','reveal finale finish closing final'),
+        ('proof','test result proof demo after feature'),
+        ('action','action moving movement use drive spin'),
+        ('wide','wide environment lifestyle profile establishing'),
+        ('detail','detail macro close texture craft dial material')):
+        if words.intersection(labels.split()):return role
+    return ''
+
+
+def timeline(length,music,fps,variant,count,fast=False):
+    """Match an authored rhythm to real downbeats, never shifting the soundtrack."""
+    end=round(length*fps)
+    hold=min(round(2.35*fps),int(end*.29))
+    count=max(3,min(48,round(length/(.97 if fast else 1.64)),max(4,count+1)))
+    count=min(count,max(3,int((length-hold/fps)/.49)+1))
+    # Micro -> macro, immediate reveal, acceleration and a long afterbeat.
+    profiles=((1.,1.24,.82,.65,.6,.81,1.3,1.4),
+              (.79,1.46,1.35,.8,.58,.68,1.12,1.32),
+              (1.35,1.15,.84,.72,.56,.52,.67,1.55),
+              (.92,.72,1.26,.59,1.02,1.4,.74,1.22))
+    weights=np.interp(np.linspace(0,7,count-1),np.arange(8),profiles[variant%4])
+    target=np.cumsum(weights)*(end-hold)/weights.sum()
+    events={}
+    if music and not music.get('_unmetered_excerpt'):
+        for at,level in zip(music.get('beats',()),music.get('strength',())):
+            tick=round(float(at)*fps)
+            if 0<tick<end:events[tick]=min(1.,max(.08,float(level)))
+        drop=music.get('drop')
+        if drop and 0<drop<length:events[round(drop*fps)]=1.25
+    # Shortest path over beat candidates. Avoid cut collisions and protect the final read.
+    states={0:(0.,())}
+    base=max(1,int(.33*fps))
+    for i,ideal in enumerate(target):
+        final=i==len(target)-1
+        radius=(.32 if final else .42)*fps
+        ticks=sorted({round(ideal)}|{k for k in events if abs(k-ideal)<=radius})
+        nxt={}
+        for at in ticks:
+            if at>end-hold+int(.16*fps):continue
+            for prev,(cost,seq) in states.items():
+                if at-prev<base:continue
+                gap=(at-prev)-(ideal-(target[i-1] if i else 0))
+                step=cost+((at-ideal)/radius)**2+.36*(gap/radius)**2
+                if events:step-=.44*events.get(at,0)+.29*(at in events)
+                if at not in nxt or step<nxt[at][0]:nxt[at]=(step,seq+(at,))
+        states=nxt
+    ticks=min(states.values())[1] if states else tuple(round(t) for t in target)
+    return [0.]+[i/fps for i in ticks]+[length],[1.]+[events.get(i,.35) for i in ticks]+[.4]
+
+
+def shot_priority(index,total,role,variant):
+    """Prefer approved visual roles, leaving identity and chronology hard constraints intact."""
+    if not role or total<3:return 0.
+    sequence=(('detail','signature','wide','action','detail','proof','hero','reveal'),
+              ('hero','wide','detail','action','proof','detail','signature','reveal'),
+              ('action','detail','wide','proof','signature','action','reveal','hero'),
+              ('signature','detail','action','wide','proof','detail','hero','reveal'))[variant%4]
+    target=sequence[round(index*7/(total-1))]
+    if target==role:return 2.45
+    if {target,role}<={'hero','reveal','wide'}:return .8
+    if index==total-1:return -1.35
+    if {target,role}<={'detail','proof','action'}:return .36
+    return 0.
+
+
+def _font(size,display=False):
+    # System fonts only. Prefer widely distributed faces with Unicode coverage.
+    for name in (('georgia.ttf','DejaVuSerif.ttf','times.ttf') if display else
+                 ('segoeui.ttf','DejaVuSans.ttf','arial.ttf')):
+        try:return ImageFont.truetype(name,size=max(8,int(size)))
+        except OSError:pass
+    return ImageFont.load_default(size=max(8,int(size)))
+
+
+def _line(w,h,text,size,y,tracking,color,display,portrait):
+    """Draw a tracked line once, centered by actual ink bounds, then crop for cheap blending."""
+    layer=Image.new('RGBA',(w,h),(0,0,0,0))
+    draw=ImageDraw.Draw(layer)
+    separated=text.isascii() and tracking>0
+    units=list(text) if separated else [text]
+    for _ in range(6):
+        font=_font(size,display)
+        widths=[font.getlength(c) for c in units]
+        gap=size*tracking if separated else 0.
+        width=sum(widths)+(len(units)-1)*gap
+        if width<=w*(.76 if portrait else .79):break
+        size*=w*(.72 if portrait else .75)/width
+    x=(w-width)/2
+    box=draw.textbbox((0,0),text,font=font)
+    top=y*h-(box[1]+box[3])/2
+    for glyph,advance in zip(units,widths):
+        draw.text((x,top),glyph,font=font,fill=color)
+        x+=advance+gap
+    rect=layer.getbbox()
+    if rect is None:raise ValueError('Brand text is empty after typesetting.')
+    return rect,np.asarray(layer.crop(rect))[:,:,3].copy(),tuple(reversed(color))
+
+
+def _smooth(x):
+    x=max(0.,min(1.,x))
+    return x*x*(3-2*x)
+
+
+class Lockup:
+    """A restrained moving end title over the actual product, using only approved copy."""
+    def __init__(self,pack,width,height,duration):
+        self.w,self.h=width,height
+        self.span=min(2.38,duration*.32)
+        self.start=duration-self.span
+        base=min(width,height*1.58)
+        portrait=height>width
+        accent=tuple(bytes.fromhex(pack['accent'][1:]))
+        self.lines=[]
+        positions=[.438,.55,.646,.719] if not portrait else [.424,.509,.585,.65]
+        if not pack.get('product'):positions=[.46,.56,.59,.664]
+        if not (pack.get('product') or pack.get('tagline') or pack.get('cta')):positions[0]=.5
+        for idx,(key,scale,track,col) in enumerate((
+            ('brand',.064,.19,(250,248,243)),('product',.018,.23,accent),
+            ('tagline',.022,.038,(233,235,239)),('cta',.016,.13,accent))):
+            if pack.get(key):
+                size=base*scale*(1.38 if portrait else 1.)
+                self.lines.append((idx,*_line(width,height,pack[key],size,positions[idx],track,col,idx==0,portrait)))
+        self.back=np.zeros((height,width,3),np.uint8)
+        self.back[:]=(18,11,7)
+
+    def apply(self,bgr,t):
+        elapsed=t-self.start
+        if elapsed<0:return bgr
+        q=elapsed/self.span
+        weight=.89*_smooth(q/.37)
+        frame=cv2.addWeighted(bgr,1.-weight,self.back,weight,0)
+        for i,(l,y,r,b),mask,col in self.lines:
+            a=_smooth((q-.07-i*.042)/.19)
+            if a<=0:continue
+            shift=round(.018*self.h*(1.-a))
+            sub=frame[y+shift:b+shift,l:r]
+            alpha=(mask.astype(np.float32)*(a/255.))[...,None]
+            sub[:]=np.clip(sub*(1.-alpha)+np.asarray(col,np.float32)*alpha+.5,0,255).astype(np.uint8)
+        return frame

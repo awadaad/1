@@ -103,6 +103,78 @@ class Updates(unittest.TestCase):
         self.call('pin','9.28-dev',ok=False)
         self.assertEqual(self.info()['selected'],'auto')
 
+    def test_first_auto_start_tries_next_after_pre_recovery_cold_failure(self):
+        self.source.add('9.28-dev');self.source.add('9.29-dev')
+        self.start.side_effect=[u.WorkerColdStartFailure('cold initialization failed'),None]
+        self.call('run')
+        state=self.info()
+        self.assertEqual(state['active'],'9.28-dev')
+        self.assertIsNone(state['previous'])
+        self.assertEqual(state['selected'],'auto')
+        self.assertEqual([x.args[1] for x in self.start.call_args_list],['9.29-dev','9.28-dev'])
+        self.assertEqual(set(state['installed']),{'9.29-dev','9.28-dev'})
+
+    def test_auto_cold_failed_package_cached_after_successful_saved_fallback(self):
+        self.call('run')
+        self.source.add('9.28-dev')
+        self.start.reset_mock()
+        self.start.side_effect=[u.WorkerColdStartFailure('cold initialization failed'),None]
+        self.call('run')
+        state=self.info()
+        self.assertEqual((state['active'],state['previous'],state['selected']),('9.27-dev',None,'auto'))
+        self.assertEqual(set(state['installed']),{'9.27-dev','9.28-dev'})
+        self.assertEqual([x.args[1] for x in self.start.call_args_list],['9.28-dev','9.27-dev'])
+        # Package passed all byte/health checks before the cold failure. On a
+        # later start, reverify/health-check it, not another full wheel install.
+        self.start.reset_mock();self.start.side_effect=None
+        with patch.object(self.source,'files',side_effect=AssertionError('unexpected redownload')):
+            self.call('run')
+        self.start.assert_called_once()
+        state=self.info()
+        self.assertEqual((state['active'],state['previous'],state['selected']),('9.28-dev','9.27-dev','auto'))
+        self.assertEqual((self.data/'my-edit').read_bytes(),b'preserve')
+        self.assertFalse(list(self.root.glob('unfinished-*')))
+
+    def test_all_cold_candidates_fail_without_claiming_an_active_installation(self):
+        for v in range(28,36):self.source.add(f'9.{v}-dev')
+        self.start.side_effect=u.WorkerColdStartFailure('cold initialization failed')
+        self.call('run',ok=False)
+        self.assertEqual([x.args[1] for x in self.start.call_args_list],
+                         ['9.35-dev','9.34-dev','9.33-dev','9.32-dev','9.31-dev'])
+        self.assertFalse(self.state.exists())
+
+    def test_post_accept_or_unverified_queue_failure_is_not_a_cold_retry(self):
+        self.source.add('9.28-dev');self.source.add('9.29-dev')
+        self.start.side_effect=u.WorkerUnavailable('ready failed after accepted')
+        self.call('run',ok=False)
+        self.assertEqual([x.args[1] for x in self.start.call_args_list],['9.29-dev'])
+        self.assertFalse(self.state.exists())
+        self.start.reset_mock()
+        self.start.side_effect=u.Failure('Worker queue could not be verified. No version switch performed.')
+        self.call('run',ok=False)
+        self.assertEqual([x.args[1] for x in self.start.call_args_list],['9.29-dev'])
+        self.assertFalse(self.state.exists())
+
+    def test_post_start_source_reverification_failure_is_fail_closed(self):
+        self.source.add('9.28-dev');self.source.add('9.29-dev')
+        def tamper(slot,version,*,record):
+            self.assertEqual((record[0],record[1]),(version,slot.name))
+            (slot/'app'/'launch.py').write_bytes(b'tampered after ready')
+        self.start.side_effect=tamper
+        self.call('run',ok=False)
+        self.assertEqual([x.args[1] for x in self.start.call_args_list],['9.29-dev'])
+        self.assertFalse(self.state.exists())
+
+    def test_pinned_start_never_tries_another_version_after_cold_failure(self):
+        self.call('pin','9.27-dev')
+        before=self.state.read_bytes()
+        self.source.add('9.28-dev')
+        self.start.side_effect=u.WorkerColdStartFailure('cold initialization failed')
+        with patch.object(self.source,'releases',side_effect=AssertionError('pinned startup must remain local')):
+            self.call('run',ok=False)
+        self.assertEqual([x.args[1] for x in self.start.call_args_list],['9.27-dev'])
+        self.assertEqual(self.state.read_bytes(),before)
+
     def test_incompatible_downgrade(self):
         self.source.add('10.0-dev')
         self.source.add('9.28-dev',schema=0)
@@ -139,6 +211,44 @@ class Updates(unittest.TestCase):
             self.call('auto',ok=False)
             self.assertFalse(self.state.exists())
         self.health.assert_not_called()
+
+    def test_package_limits_match_git_fetch_at_exact_boundaries(self):
+        version='9.27-dev'
+        tree=self.source.add(version)
+        sha=self.source.refs[version]
+        def manifest(payload):
+            payload.pop('SHA256SUMS',None)
+            payload['SHA256SUMS']=''.join(f'{hashlib.sha256(data).hexdigest()}  {name}\n'
+                                          for name,data in payload.items()).encode()
+            return payload
+        def fetch(payload):
+            # Exact Git ls-tree and cat-file protocol, mocked transport only.
+            entries=b''.join(f'100644 blob {hashlib.sha1(data).hexdigest()} {len(data)}\t{name}\0'.encode()
+                             for name,data in payload.items())
+            with patch.object(u,'execute',side_effect=[b'',u.URL.encode(),b'',sha.encode(),entries,*payload.values()]):
+                return u.Github().files(sha)
+        tree['metadata.json']=b'""'
+        for n in range(u.MAX_RELEASE_FILES-len(tree)):
+            tree[f'metadata-{n}.json']=b'{}'
+        manifest(tree)
+        extra=16_000_000-sum(map(len,tree.values()))
+        tree['metadata.json']=b'"'+b'x'*extra+b'"'
+        manifest(tree)
+        self.assertEqual(len(tree),u.MAX_RELEASE_FILES)
+        self.assertEqual(sum(map(len,tree.values())),16_000_000)
+        self.assertEqual(fetch(tree),tree)
+        self.assertEqual(u.verify(tree,version,sha),hashlib.sha256(tree['SHA256SUMS']).hexdigest())
+        # Independently exceed each bound, with correct self-consistent hashes.
+        over_count=manifest(dict(tree,**{'metadata.json':b'{}','extra.json':b'{}'}))
+        self.assertEqual(len(over_count),u.MAX_RELEASE_FILES+1)
+        self.assertLess(sum(map(len,over_count.values())),16_000_000)
+        over_bytes=manifest(dict(tree,**{'metadata.json':tree['metadata.json']+b' '}))
+        self.assertEqual(len(over_bytes),u.MAX_RELEASE_FILES)
+        self.assertEqual(sum(map(len,over_bytes.values())),16_000_001)
+        for payload,reason in ((over_count,'Invalid tree size'),(over_bytes,'Oversized')):
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(u.Failure,reason):fetch(payload)
+                with self.assertRaisesRegex(u.Failure,reason):u.verify(payload,version,sha)
 
     def test_bad_cache(self):
         self.call('auto')

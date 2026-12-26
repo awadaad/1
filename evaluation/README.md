@@ -230,6 +230,25 @@ reviewers, or invents votes.
        python -m evaluation.matched freeze PRIVATE_STUDY TUNING_CORPUS
        python -m evaluation.matched token PRIVATE_STUDY case01
 
+   Freeze also inventories the complete supplied tuning and held-out media:
+   for each exact file SHA-256, decode the entire unambiguous visual stream in
+   its native pixel format and geometry, and seal the exact frame-sequence
+   identity. Container metadata, timestamps and audio do not make a visual
+   source independent. Identical decoded sequences across tuning/held-out or
+   distinct held-out groups reject before sealing. Bytes and all held-out
+   inputs are rechecked after decoding. The audit never follows playlists or
+   URLs; unsupported, ambiguous, corrupt or over-budget sources abstain rather
+   than hashing a prefix. A real human panel requires complete coverage (at
+   least one verified visual in the supplied tuning corpus and each case).
+   Current bounds are 2,048 unique files, 2 GiB encoded per file, 4,096 pixels
+   per dimension, 18,000 frames/12 billion decoded pixels per visual source,
+   120 billion total decoded pixels, 150 seconds per decode and 900 seconds
+   overall. Do not omit actual tuning files merely to fit a study's budget;
+   a rehearsal can retain incomplete coverage but cannot make a human claim.
+   Only exact native frame identity is checked, not scene-level leakage under
+   crops, excerpts, re-encoding or similar footage. Organizer verification of
+   true unseen source sessions remains necessary.
+
    Record the freeze digest outside the editable study folder, before either
    editor renders. For each case, collect ai.mp4 and human.mp4 plus ai.json
    and human.json. Each attestation specifies the case token and master hash:
@@ -250,12 +269,26 @@ reviewers, or invents votes.
    briefs. Nonzero samples do not establish provenance, audibility or musical fit. Do not repair
    masters for evaluation. The tool strips metadata and creates identically
    encoded playback copies, with hashes preserved in the private assignment
-   key. Record the printed key digest before sending packets. Give each
+   key. Packaging also decodes the final playback copies and compares exact
+   frame and PCM-block hashes, rational presentation timestamps, and stream
+   interpretation. It rejects identical presented cuts within or across cases
+   even when container bytes differ, before publishing any packets. This is
+   exact identity, not a perceptual-duplicate or source-leakage detector.
+   The private key also seals the exact generated index.html of each
+   anonymous packet, including its frozen brief, neutral presentation and
+   assigned-code export logic. Record the printed key digest before sending
+   packets. Give each
    reviewer only their assigned random-code folder (not private.json);
    privately track delivery by reviewer pseudonym. The viewer opens index.html
    locally, watches A then B with the same display and volume, and saves the
-   named ballot. Verify the actual reviewer identity separately.
-5. Collect unchanged ballot filenames into a fresh private directory:
+   named ballot. New packets embed only their assigned anonymous random code
+   in the ballot JSON; no reviewer name, author label or presentation mapping
+   is disclosed. Verify the actual reviewer identity separately.
+5. Collect unchanged ballot files and filenames into a fresh private directory.
+   Keep the original retained index.html, A.mp4 and B.mp4 in every assigned
+   packet directory next to private.json; do not edit the page, re-encode or
+   swap the files. Never fill
+   a missing assignment by renaming or copying a different ballot:
 
        python -m evaluation.matched tally PRIVATE_PACKETS/private.json BALLOTS KEY_DIGEST
 
@@ -264,7 +297,30 @@ reviewers, or invents votes.
    block the gate. The one-sided exact binomial case sign test requires p<=.05.
    Human-panel evidence additionally requires an eligible preregistered design
    and a strict majority of cases won in **each genre and against each represented
-   editor**. These subgroup checks prevent a pooled win from masking an editor
+   editor**, a sealed complete visual source-identity inventory from freeze,
+   and a sealed, complete distinct-decoded-playback inventory from packaging.
+   New assignment keys also seal the anonymous-packet ballot schema; each
+   exported ballot must carry exactly the assigned code matching its filename.
+   Missing, mismatched and copied-under-another-filename ballots reject.
+   Identical answer patterns from different correctly bound packets remain
+   valid; code binding catches assignment errors, not dishonest people or
+   altered JSON. A historical key without either inventory or without the
+   ballot-binding schema can reproduce explicitly named numerical thresholds,
+   but cannot authorize a human-panel preference claim. Tally also hashes
+   every retained A/B file against the sealed playback hash of that case and
+   assigned side. The report counts exact matches, missing/unreadable and
+   mismatched copies. Missing packets, modified bytes, swapped sides or
+   missing/invalid sealed playback hashes block human and generic preference
+   authorization while keeping the numerical ballot arithmetic visible.
+   A byte-identical retained copy is valid. Tally independently verifies
+   each retained index.html against its sealed packet-specific page hash;
+   a missing/altered/swapped page or absent/invalid page inventory also
+   blocks authorization even with unchanged media and bound ballots.
+   The original frozen brief and anonymous playback instructions must remain
+   intact. These are local retained-file checks, not proof of the actual
+   page or files seen or watched by a reviewer. An unbound key cannot
+   authorize the generic preference threshold either. These subgroup
+   checks prevent a pooled win from masking an editor
    matchup; they are not per-subgroup tests of significance or a power calculation.
    The report distinguishes the historical case-mix threshold, numerical panel
    threshold, and the actual human-panel threshold. A rehearsal never counts as
@@ -527,3 +583,59 @@ This is a specific actual-output correctness improvement; it is not
 evidence of chosen typography taste, general subtitle readability,
 safe social-media UI overlay zones, or human preference. Horizontal
 line behavior outside this vertical-fit defect remains unchanged.
+
+### Source-to-active-picture tracking coordinates
+
+The scene/shot trackers observe the complete source canvas, including any
+black side bars. Previously, the renderer used the returned full-source
+normalized x-coordinates directly in the narrower active-picture crop
+(and supplied a crop-width ratio in the wrong units to the tracker).
+That could hide a tracked object even though a feasible portrait crop
+existed. The corrected tracker clamp ratio uses the actual uncropped
+width; interpolate the same source-time path and then convert once using
+the exact integer crop-left offset and active width. Full-width crops
+remain identity; the camera and reveal review share the mapped centers.
+
+Run `python -m tests.test_crop_coordinates --probe` and
+`python -m unittest tests.test_crop_coordinates` in an isolated runtime.
+The test constructs and encodes silent moving-target sources with asymmetric
+and symmetric side bars, vertical-only bars, and no bars. Real decoded
+bar analysis, subject_path, ShotReader timestamps, camera transforms,
+and decoded output measure the unique bright object's area; there is
+no identity-model claim. The fixed camera transform is the same in
+each pair except for the source/crop coordinate correction. At 180×320
+the following 44-frame controls were measured (a frame is counted as
+clipped when decoded core-area retention falls below 96%):
+
+| Control | Minimum visible core area, old → new | Clipped frames, old → new |
+| --- | ---: | ---: |
+| Left side bar | 58.07% → 97.49% | 44 → 0 |
+| Right side bar | 56.14% → 97.40% | 44 → 0 |
+| Symmetric side bars | 97.46% → 97.61% | 0 → 0 |
+| .75× retimed left side bar | 58.07% → 97.46% | 44 → 0 |
+
+No-bar and vertical-only letterbox controls are byte-identical in both
+raw and decoded pictures. All corrected controls have decoded object
+centroid step-change at most 2 output pixels, the same maximum measured
+in those normal controls. Correct tracking can move the camera farther
+than the erroneous compressed coordinate, and camera/centroid variation
+was not identical to the clipped legacy output; peak corrected source
+camera step-change remained under 1.5 pixels of 640 source width.
+The source-time sampling error was zero on these paired traces.
+
+Two additional controls execute the actual production render frame writer;
+only the audio-master boundary and FFmpeg mux are substituted with a
+video-only path, explicitly removing the second input/audio map before
+launch. No audio file is created or opened. The ordinary shot tracker
+retained 44 identical native source times from .20–1.63333 s and improved
+minimum visible area 58.08% → 97.78%, clipped frames 44 → 0. A known-cut,
+fast-moving target at .75× used the actual reusable scene tracker in both
+pairs (no shot fallback), preserved all 44 identical retrieved source
+times .20–1.275 s, and improved minimum area 64.97% → 99.40%, clipped
+frames 16 → 0. The hold/reversal control verifies one conversion after
+source-time interpolation rather than a second time transform.
+
+These are isolated actual-pixel/source-clock controls, not evidence of
+general identity recognition, multi-target or arbitrary action understanding,
+real footage preference, or native GPU performance. No effect intensity,
+transition timing, source order, or creative selection is changed.

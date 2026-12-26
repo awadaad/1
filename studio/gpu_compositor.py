@@ -229,3 +229,12 @@ class LayerCompositor:
 
     def __exit__(self,*_):
         self.close()
+
+
+def get_gpu_processor(mode="auto"):
+    """OpenCV's PyPI builds are CPU-only. Keep frame FX independent of the NVENC encoder."""
+    from .fx_engine import grade_frame
+    from types import SimpleNamespace
+    if mode not in ('auto','cpu'):
+        raise CompositorUnavailable('Explicit GPU grading requires a compatible runtime')
+    return SimpleNamespace(grade_frame=grade_frame,backend='CPU',device_name='OpenCV')

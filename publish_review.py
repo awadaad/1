@@ -14,6 +14,32 @@ ROOT = Path(__file__).resolve().parent
 REPO = 'awadaad/lplplwok'
 URL = 'https://github.com/' + REPO + '.git'
 FILES = set("""
+.gitattributes START_HERE.md install_face_tools.bat studio/campaign.py studio/social_sources.py studio/edit_styles.py studio/fx_engine.py studio/sound_design.py studio/telegram_ux.py tests/test_telegram_ux.py
+tests/test_social_sources.py tests/test_edit_styles.py tests/test_fx_engine.py tests/test_sound_design.py tests/test_infra_fixes.py tests/test_integration_e2e.py
+CRITIC_COLOR_SHOTS.md FACTUAL_RENDER_PICTURE.md tests/test_critic_color_shots.py tests/test_factual_render_picture.py
+PERMISSIONED_REFERENCE_EVIDENCE.md tests/test_grounded_anchor_repair.py
+ADAPTIVE_CANDIDATES.md tests/test_adaptive_candidates.py AWARD_DISCOVERY_LEDGER.md
+SCENE_DETECTOR_AUDIT.md evaluation/frozen_scene_detectors_c37.py evaluation/scenedetect_audit.py evaluation/scenedetect_audit_baseline.json evaluation/scenedetect_audit_corrected.json evaluation/scenedetect_audit_holdout.json studio/cut_evidence.py tests/test_cut_evidence.py evaluation/factual_source_clock_actual.json
+SELECTED_IDENTITY_EVIDENCE.md studio/identity_evidence.py tests/test_selected_identity_evidence.py studio/acquisition_visual.py tests/test_acquisition_visual.py tests/test_landscape_default.py
+FACTUAL_SOURCE_CLOCK.md REPAIR_PREFLIGHT.md SEMANTIC_PACKET_REVIEW.md evaluation/semantic_packet_review.py evaluation/semantic_pts_holdout.json evaluation/semantic_pts_probe.py evaluation/semantic_pts_results.json tests/test_repair_preflight_budget.py tests/test_semantic_packet_review.py
+COMPONENT_AUDIT.md
+ACQUISITION_COMBINED_PROBE.md evaluation/acquisition_combined_evidence.json evaluation/acquisition_combined_probe.py tests/test_acquisition_combined_evidence.py AUDIO_ONLY_QC.md tests/test_audio_only_qc.py
+FIT_MOTION_GATE.md ACQUISITION_ADAPTIVE.md studio/acquisition.py tests/test_acquisition.py
+PREVIEW_EVIDENCE.md studio/preview_evidence.py tests/test_acquisition_evidence.py tests/test_footage_download.py tests/test_preview_evidence.py
+PIPELINE_AUDIT.md STORY_FACTS_EXPERIMENT.md studio/story_facts.py tests/test_story_facts.py
+GRID_ASPECT.md PERFORMANCE_SCENE_REVIEW.md VOCAL_SCENE_SAFETY.md evaluation/frozen_scene_trigger_precision_policy.py evaluation/performance_scene_frozen_runner.py evaluation/performance_scene_holdout.json evaluation/performance_scene_results.json evaluation/performance_scene_review.py evaluation/performance_scene_source_contract.py evaluation/performance_scene_source_contract_results.json evaluation/performance_scene_transfer_results.json evaluation/performance_scene_transfer_review.py evaluation/vocal_scene_safety.py evaluation/vocal_scene_safety_results.json studio/vocal_scene.py tests/test_grid_aspect.py tests/test_performance_scene_review.py tests/test_vocal_scene_safety.py
+FACTUAL_CONSTRAINTS.md NATIVE_MODEL_AB_EVIDENCE.md evaluation/native_model_ab_observed.json studio/factual_constraints.py tests/test_factual_constraints.py
+SPRITE_FRIGHT_SCOPE.md evaluation/sprite_fright_scoped_probe.py evaluation/sprite_fright_scoped_evidence.json tests/test_sprite_fright_scoped_evidence.py
+DASH_PICTURE_EXTRACTS.md evaluation/dash_picture_extract_probe.py evaluation/dash_picture_extract_evidence.json tests/test_dash_picture_extract_evidence.py
+SCENE_TRIGGER_PRECISION.md evaluation/frozen_original22_lexical.py evaluation/frozen_sports_scene_policy68.py evaluation/scene_trigger_recovery.py evaluation/scene_trigger_recovery_controls.json evaluation/scene_trigger_recovery_results.json tests/test_scene_trigger_recovery.py
+SPORTS_SCENE_SAFETY.md studio/sports_scene.py tests/test_sports_scene_safety.py evaluation/sports_scene_admission_review.py evaluation/sports_scene_holdout_new.json evaluation/sports_scene_transfer_review.py evaluation/sports_scene_frozen_transfer_results.json evaluation/routing_transfer61_holdout_frozen.json
+REFERENCE_EXPANSION68.md evaluation/reference_expansion_sports.py evaluation/reference_expansion_sports_evidence.json tests/test_reference_expansion_sports.py
+REFERENCE_EXPANSION64.md evaluation/reference_expansion64.py evaluation/reference_expansion64_evidence.json evaluation/sol_levante_partial_evidence.json tests/test_reference_expansion64.py
+tests/test_ai_requests.py
+CONTENT_ENRICHMENT61.md evaluation/content_enrichment61.py evaluation/content_enrichment_comparison61.py evaluation/content_enrichment61_sources.json evaluation/content_enrichment61_observations.json evaluation/content_enrichment61_holdout.json evaluation/pre_content_enrichment_seed61.json evaluation/frozen_reference_admission_49.py evaluation/frozen_routing_adapter_49.py tests/test_content_enrichment61.py
+studio/creative_status.py tests/test_creative_status.py
+SEED_ENRICHMENT.md tests/test_seed_enrichment.py
+tests/test_crop_coordinates.py tests/test_effect_clock.py tests/test_fast_shutter.py tests/test_kinetic_viewport.py tests/test_transition_direction.py
 GENRE_RETRIEVAL_HOLDOUT.md evaluation/genre_retrieval.py evaluation/genre_retrieval_holdout.json tests/test_genre_retrieval.py
 tests/test_typography_bounds.py
 tests/test_review_sheet.py
@@ -48,6 +74,29 @@ def inventory(folder):
             for f in folder.rglob('*') if f.is_file()}
 
 
+def write_manifest(root=ROOT, files=None):
+    """Regenerate SHA256SUMS atomically with LF endings for the exact release allowlist."""
+    allowlist = sorted(FILES if files is None else files)
+    hashes = {}
+    for item in allowlist:
+        src = root / item
+        require(src.is_file() and not src.is_symlink() and not src.is_junction(),
+                'Missing file or link ' + item)
+        hashes[item] = hashlib.sha256(src.read_bytes()).hexdigest()
+    payload = ''.join(f'{hashes[k]}  {k}\n' for k in allowlist).encode('ascii')
+    with tempfile.NamedTemporaryFile('wb', dir=root, delete=False) as out:
+        out.write(payload)
+        out.flush()
+        os.fsync(out.fileno())
+        tmp_path = Path(out.name)
+    try:
+        os.replace(tmp_path, root / 'SHA256SUMS')
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return hashes
+
+
 def scan(folder):
     # No network verification of potential findings. Never echo candidate secrets.
     report = json.loads(run(folder,'detect-secrets','scan','--no-verify','--all-files','.'))
@@ -66,6 +115,7 @@ def scan(folder):
 # Exact range endpoints bind every intervening first-parent commit. Before a
 # release, the integrator records the actual verified main checkpoint here.
 DEV_RANGES = {
+    '5263a74cd838116dc3219e47c735fb1e36d50fbf': '0041a113d552b94002e07ca0e2fff8e7d3279577',  # pragma: allowlist secret
     '93d91f1542e44298d590013483ea82185b774c3f': '5263a74cd838116dc3219e47c735fb1e36d50fbf',  # pragma: allowlist secret
     'c4268b399c7b77d7b4d71514137d3dc03e7c63b4': '93d91f1542e44298d590013483ea82185b774c3f',  # pragma: allowlist secret
     '15c61de4be12bbf6ac877c166d0a31edaaa03874': 'c4268b399c7b77d7b4d71514137d3dc03e7c63b4',  # pragma: allowlist secret
@@ -296,7 +346,14 @@ def release(publish):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--publish',action='store_true')
-    release(parser.parse_args().publish)
+    parser.add_argument('--refresh-manifest',action='store_true',
+                        help='Regenerate SHA256SUMS in place from the FILES allowlist')
+    args=parser.parse_args()
+    if args.refresh_manifest:
+        hashes=write_manifest(ROOT,FILES)
+        print('Refreshed SHA256SUMS for',len(hashes),'files',flush=True)
+        return
+    release(args.publish)
 
 
 if __name__=='__main__':

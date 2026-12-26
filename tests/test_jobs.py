@@ -239,6 +239,413 @@ class QueueControlBotTests(unittest.TestCase):
         worker.join(5)
         self.assertFalse(worker.is_alive())
 
+    def test_cancel_during_local_inference_stops_at_response_and_status_shows_actual_wait(self):
+        import time
+        import requests
+        from test_ai_requests import response
+        e=self.editor
+        first=self.submit(name="Current job")
+        second=self.submit(name="Next job")
+        entered,release=threading.Event(),threading.Event()
+        first_calls=[];completed=[]
+        def post(_url,**kw):
+            body=kw['json']
+            content=body['messages'][0]['content']
+            if 'FIRST_PRIVATE_PROMPT' in content:
+                first_calls.append(1)
+                if len(first_calls)==1:
+                    entered.set()
+                    if not release.wait(8): raise OSError('fixture timed out')
+                    # No valid final; normally retries with larger budget.
+                    return response(thinking='PRIVATE_DRAFT_SENTINEL',done='length')
+            return response('{"valid":true}',tokens=100)
+        def work(job):
+            job['stage']='Planning local edit'
+            prompt='FIRST_PRIVATE_PROMPT' if job is first else 'NEXT_PRIVATE_PROMPT'
+            value=e.ai_json(prompt,['PRIVATE_IMAGE_SENTINEL'])
+            completed.append((job['_queue_id'],value))
+        with mock.patch.object(e,'AI',dict(ok=True,model='qwen3-vl:8b',fails=0)), \
+             mock.patch.object(requests,'post',side_effect=post):
+            worker=self.start_worker(work)
+            self.addCleanup(release.set)
+            try:
+                self.assertTrue(entered.wait(3))
+                self.request('/status')
+                status1=self.bot.send.call_args.args[1]
+                time.sleep(1.1)
+                self.request('/status')
+                status2=self.bot.send.call_args.args[1]
+                self.request('/cancel '+first['_queue_id'])
+                self.request('/status')
+                cancelling=self.bot.send.call_args.args[1]
+                # Other/background callers must not inherit this job's cancel.
+                self.assertEqual(e.ai_json('UNRELATED_REQUEST',optional=True),{'valid':True})
+            finally:
+                release.set()
+                self.bot.jobs.put(None)
+                worker.join(8)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(len(first_calls),1,'cancelled edit retried the model after its safe response boundary')
+        self.assertEqual(completed,[(second['_queue_id'],{'valid':True})])
+        self.assertIn('Local AI visual request 1/2',status1)
+        self.assertIn('Local AI visual request 1/2',status2)
+        import re
+        def seconds(text):
+            match=re.search(r"waited (\d+):(\d{2})",text)
+            self.assertIsNotNone(match)
+            return int(match.group(1))*60+int(match.group(2))
+        self.assertGreaterEqual(seconds(status2)-seconds(status1),1)
+        self.assertIn('progress unknown',status2)
+        self.assertIn('Cancellation requested',cancelling)
+        self.assertIn('Local AI visual request 1/2',cancelling)
+        for secret in ('FIRST_PRIVATE_PROMPT','PRIVATE_DRAFT_SENTINEL','PRIVATE_IMAGE_SENTINEL'):
+            self.assertNotIn(secret,status1+status2+cancelling)
+        self.assertEqual(self.bot.journal.pending(),[])
+        self.kill.assert_not_called()
+        self.request('/status')
+        self.assertNotIn('Local AI visual request',self.bot.send.call_args.args[1])
+
+    def test_inference_wait_is_visible_in_real_running_edit_heartbeat(self):
+        import requests
+        from test_ai_requests import response
+        e=self.editor
+        source=self.folder/'local-source.mp4';source.write_bytes(b'local metadata marker; never decoded')
+        work=self.folder/'work';work.mkdir();inbox=self.folder/'inbox';inbox.mkdir()
+        job=self.bot.journal.add(dict(chat=1,text='edit',paths=[str(source)],items=[],seed=4))
+        self.bot.jobs.put(job)
+        self.bot.send=mock.Mock(return_value={'message_id':7})
+        entered,heartbeat,release=threading.Event(),threading.Event(),threading.Event()
+        messages=[]
+        def edit(chat,mid,text):
+            messages.append((chat,mid,text))
+            if 'Local AI visual request 1/2' in text:
+                heartbeat.set()
+            return True
+        self.bot.edit=mock.Mock(side_effect=edit)
+        def infer(*args,**kwargs):
+            entered.set()
+            if not release.wait(8): raise OSError('fixture timed out')
+            return response('{"valid":true}',tokens=100)
+        def render(paths,opts,progress,wd,**kwargs):
+            progress('Planning local edit',frac=.5,stage=True)
+            self.assertEqual(e.ai_json('HEARTBEAT_PRIVATE_PROMPT',['PRIVATE_IMAGE']),{'valid':True})
+            raise e.UserError('controlled stop before rendering')
+        self.bot.is_allowed=lambda *a:True
+        with mock.patch.multiple(e,WORK=work,INBOX=inbox,LAST=self.folder/'last',LIBRARY_DIR=self.folder/'library',
+                                 OUT_DIR=self.folder/'out',CACHE=self.folder,AI_MODE='off'), \
+             mock.patch.object(e,'AI',dict(ok=True,model='qwen3-vl:8b',fails=0)), \
+             mock.patch.object(e,'save_cfg'),mock.patch.object(e,'make_edit',side_effect=render), \
+             mock.patch.object(requests,'post',side_effect=infer):
+            worker=self.start_worker(self.bot.run_job)
+            self.addCleanup(release.set)
+            try:
+                self.assertTrue(entered.wait(4),'model request did not start')
+                self.assertTrue(heartbeat.wait(4),'real reporter did not show an in-flight model request')
+                chat,mid,text=messages[-1]
+                self.assertEqual((chat,mid),(1,7))
+                self.assertIn('progress unknown',text)
+                self.assertIn('Elapsed ',text)
+                self.assertNotIn('HEARTBEAT_PRIVATE_PROMPT',text)
+                self.assertNotIn('PRIVATE_IMAGE',text)
+                self.assertNotIn('%',text)
+            finally:
+                release.set();self.bot.jobs.put(None);worker.join(8)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(self.bot.journal.pending(),[])
+
+    def test_running_cancel_interrupts_only_exact_native_job_child_and_keeps_other_jobs(self):
+        e=self.editor
+        first=self.submit(name="Native blocked fixture")
+        cancelled_waiting=self.submit(name="Cancel waiting")
+        next_job=self.submit(name="Keep next")
+        entered=threading.Event();first_done=threading.Event();next_done=threading.Event()
+        children=[];helpers=[];outputs=[]
+        # A harmless sleeping Python subprocess stands in for a blocked
+        # native executable. No actual footage, model, or user process.
+        cmd=[sys.executable,'-I','-c','import time;time.sleep(30)']
+        unrelated=subprocess.Popen(cmd,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        def cleanup_unrelated():
+            if unrelated.poll() is None:unrelated.kill()
+            unrelated.wait(timeout=5)
+        self.addCleanup(cleanup_unrelated)
+        def work(job):
+            if job['_queue_id']==first['_queue_id']:
+                # Explicit alternate-executable calls are not native-media
+                # ownership, even if a test uses the same harmless binary.
+                helper=e.subprocess.Popen(cmd,executable=sys.executable,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                helpers.append(helper)
+                with e.subprocess.Popen(cmd,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) as child:
+                    children.append(child);entered.set();child.wait()
+                first_done.set()
+                if self.bot.cancel_flag.is_set():raise e.Cancelled()
+            else:
+                r=e.sh([sys.executable,'-I','-c','print("next retained")'],timeout=5)
+                self.assertEqual(r.returncode,0);outputs.append(job['_queue_id']);next_done.set()
+        with mock.patch.object(e,'FFMPEG',sys.executable):
+            worker=self.start_worker(work)
+            try:
+                self.assertTrue(entered.wait(5))
+                child,=children
+                self.request('/cancel '+cancelled_waiting['_queue_id'])
+                self.assertFalse(self.bot.journal.contains(cancelled_waiting['_queue_id']))
+                self.assertIsNone(child.poll());self.assertIsNone(unrelated.poll());self.assertIsNone(helpers[0].poll())
+                kill=child.kill
+                def committed_signal():
+                    # Observe the actual reopened durable row at signal time.
+                    self.assertFalse(JobJournal(self.bot.journal.path).contains(first['_queue_id']))
+                    kill()
+                with mock.patch.object(child,'kill',side_effect=committed_signal) as signal:
+                    self.request('/cancel '+first['_queue_id'])
+                    self.assertTrue(first_done.wait(3),'native child remained blocked after durable running cancellation')
+                    self.assertTrue(signal.called)
+                self.assertIsNotNone(child.returncode);self.assertIsNone(unrelated.poll());self.assertIsNone(helpers[0].poll())
+                self.assertTrue(next_done.wait(5));self.assertEqual(outputs,[next_job['_queue_id']])
+                self.assertFalse(self.bot.journal.contains(first['_queue_id']))
+                self.kill.assert_not_called()
+            finally:
+                for child in children+helpers:
+                    if child.poll() is None:child.kill()
+                    child.wait(timeout=5)
+                self.bot.jobs.put(None);worker.join(5)
+        self.assertFalse(worker.is_alive());self.assertEqual(self.bot.journal.pending(),[])
+        self.assertFalse(self.bot.cancel_flag.is_set())
+
+    def test_cancel_between_native_spawn_and_registration_reaps_exact_child(self):
+        e=self.editor
+        job=self.submit(name="Spawn race")
+        spawned,allow_registration=threading.Event(),threading.Event()
+        children=[];after=[]
+        real_class=e._TrackedPopen.__bases__[0];launch=real_class.__init__
+        cmd=[sys.executable,'-I','-c','import time;time.sleep(30)']
+        def delayed_init(child,*a,**kw):
+            launch(child,*a,**kw)
+            if a and a[0]==cmd:
+                children.append(child);spawned.set();allow_registration.wait(8)
+        def work(item):
+            e.sh(cmd,timeout=30)
+            after.append(item['_queue_id'])
+        with mock.patch.object(e,'FFMPEG',sys.executable),mock.patch.object(real_class,'__init__',delayed_init):
+            worker=self.start_worker(work)
+            try:
+                self.assertTrue(spawned.wait(5))
+                child,=children
+                # The actual child exists but the tracked constructor is
+                # paused before it can register the exact handle.
+                with self.bot.job_lock():
+                    self.assertEqual(self.bot._worker_ai_activity['media_children'],set())
+                self.request('/cancel '+job['_queue_id'])
+                self.assertFalse(JobJournal(self.bot.journal.path).contains(job['_queue_id']))
+                self.assertIsNone(child.poll())
+                allow_registration.set();self.bot.jobs.put(None);worker.join(5)
+                self.assertFalse(worker.is_alive(),'late registered child remained blocked')
+                self.assertIsNotNone(child.returncode);self.assertEqual(after,[])
+                self.assertIn('Job cancelled',str(self.bot.send.call_args_list))
+            finally:
+                allow_registration.set()
+                for child in children:
+                    if child.poll() is None:child.kill()
+                    child.wait(timeout=5)
+                self.bot.jobs.put(None);worker.join(5)
+        self.kill.assert_not_called();self.assertEqual(self.bot.journal.pending(),[])
+
+    def test_blocked_native_sh_reports_cancelled_and_never_uses_ended_child_output(self):
+        import time
+        e=self.editor
+        job=self.submit(name="Blocked probe fixture")
+        ready=self.folder/'probe-ready';consumed=[]
+        code=f'from pathlib import Path;import time;Path({str(ready)!r}).touch();time.sleep(30)'
+        def work(item):
+            result=e.sh([sys.executable,'-I','-c',code],timeout=30)
+            consumed.append(result.returncode)
+        with mock.patch.object(e,'FFPROBE',sys.executable):
+            worker=self.start_worker(work)
+            try:
+                until=time.monotonic()+5
+                while not ready.exists() and time.monotonic()<until:time.sleep(.01)
+                self.assertTrue(ready.exists())
+                with self.bot.job_lock():
+                    child,=self.bot._worker_ai_activity['media_children']
+                self.request('/cancel '+job['_queue_id']);self.bot.jobs.put(None);worker.join(5)
+                self.assertFalse(worker.is_alive());self.assertIsNotNone(child.returncode)
+                self.assertEqual(consumed,[]);self.assertIn('Job cancelled',str(self.bot.send.call_args_list))
+                self.assertNotIn('Edit stopped during',str(self.bot.send.call_args_list))
+            finally:
+                if 'child' not in locals():
+                    with self.bot.job_lock():
+                        activity=self.bot._worker_ai_activity or {}
+                        cleanup=tuple(activity.get('media_children',()))
+                else:cleanup=(child,)
+                for process in cleanup:
+                    if process.poll() is None:process.kill()
+                    process.wait(timeout=5)
+                self.bot.jobs.put(None);worker.join(5)
+        self.kill.assert_not_called()
+
+    def test_native_render_failure_after_durable_cancel_is_reported_as_cancelled_not_error(self):
+        e=self.editor
+        source=self.folder/'local-source.mp4';source.write_bytes(b'fixture-only-no-media')
+        job=self.bot.journal.add(dict(chat=1,text='6s',items=[dict(kind='local',path=str(source))],seed=2))
+        self.bot.jobs.put(job);self.bot.jobs.put(None);self.bot.send=mock.Mock(return_value=None);self.bot.hq=None
+        entered=threading.Event();children=[]
+        def render(*a,**kw):
+            with e.subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(30)'],stderr=subprocess.DEVNULL) as child:
+                children.append(child);entered.set();child.wait()
+            raise RuntimeError('fixture native pipe broke after cancellation')
+        with mock.patch.multiple(e,WORK=self.folder/'work',OUT_DIR=self.folder/'out',INBOX=self.folder,
+                                 LAST=self.folder/'last',CACHE=self.folder,LIBRARY_DIR=self.folder/'library',
+                                 AI_MODE='off',FFMPEG=sys.executable),mock.patch.object(e,'make_edit',side_effect=render), \
+             mock.patch.object(e,'save_cfg'):
+            worker=threading.Thread(target=self.bot.worker,daemon=True);worker.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.request('/cancel '+job['_queue_id']);worker.join(5)
+                self.assertFalse(worker.is_alive());self.assertEqual(len(children),1)
+                self.assertIsNotNone(children[0].returncode)
+                notices=str(self.bot.send.call_args_list)
+                self.assertIn('Edit cancelled',notices);self.assertNotIn('Edit stopped',notices)
+                self.assertNotIn('native pipe broke',notices);self.assertNotIn('error_site',self.bot.chat_cfg(1))
+            finally:
+                for child in children:
+                    if child.poll() is None:child.kill()
+                    child.wait(timeout=5)
+                self.bot.jobs.put(None);worker.join(5)
+        self.kill.assert_not_called();self.assertEqual(self.bot.journal.pending(),[])
+        self.assertEqual(source.read_bytes(),b'fixture-only-no-media')
+
+    def test_cancelled_worker_reaps_abandoned_native_handle_and_does_not_spawn_again(self):
+        e=self.editor
+        job=self.submit(name="Abandoned native reader")
+        next_job=self.submit(name="Next native fixture")
+        entered=threading.Event();children=[];activity_seen=[];outputs=[]
+        forbidden=self.folder/'forbidden-post-cancel-spawn'
+        def work(item):
+            if item['_queue_id']==job['_queue_id']:
+                # Simulate an interrupted direct reader which leaves its
+                # handle to the worker's cancellation cleanup, without wait().
+                child=e.subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(30)'],stderr=subprocess.DEVNULL)
+                children.append(child);activity_seen.append(e._WORKER_AI.activity)
+                entered.set();self.bot.cancel_flag.wait(5)
+                e.sh([sys.executable,'-I','-c',f'from pathlib import Path;Path({str(forbidden)!r}).touch()'],timeout=5)
+                outputs.append('incorrect post-cancel subprocess')
+            else:
+                outputs.append(item['_queue_id'])
+        with mock.patch.object(e,'FFMPEG',sys.executable):
+            worker=self.start_worker(work)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.request('/cancel '+job['_queue_id']);self.bot.jobs.put(None);worker.join(5)
+                self.assertFalse(worker.is_alive());self.assertEqual(outputs,[next_job['_queue_id']])
+                self.assertFalse(forbidden.exists());self.assertIsNotNone(children[0].returncode)
+                self.assertEqual(activity_seen[0]['media_children'],set())
+                self.assertIn('Job cancelled',str(self.bot.send.call_args_list))
+            finally:
+                for child in children:
+                    if child.poll() is None:child.kill()
+                    child.wait(timeout=5)
+                self.bot.jobs.put(None);worker.join(5)
+        self.kill.assert_not_called();self.assertEqual(self.bot.journal.pending(),[])
+
+    def test_cancelled_album_native_reference_read_does_not_log_false_failure_or_continue_members(self):
+        import time
+        e=self.editor
+        job=self.bot.journal.add(dict(chat=1,text='reference',album_action='reference',
+            items=[dict(kind='tg',name='first.mp4',file_id='first-fixture'),dict(kind='tg',name='second.mp4',file_id='second-fixture')],seed=2))
+        self.bot.jobs.put(job);self.bot.jobs.put(None);self.bot.send=mock.Mock(return_value=None)
+        ready=self.folder/'album-ready';downloaded=[];consumed=[]
+        def download(ident,path):
+            downloaded.append(ident);path.write_bytes(b'local-marker-not-media');return path
+        self.bot.download=download
+        def measure(*a,**kw):
+            code=f'from pathlib import Path;import time;Path({str(ready)!r}).touch();time.sleep(30)'
+            e.sh([sys.executable,'-I','-c',code],timeout=30)
+            consumed.append('invalid reference')
+            return {}
+        with mock.patch.multiple(e,CACHE=self.folder,WORK=self.folder/'work',FFMPEG=sys.executable), \
+             mock.patch.object(e,'measure_clip',side_effect=measure),mock.patch.object(self.bot,'absorb_ref') as absorb:
+            worker=threading.Thread(target=self.bot.worker,daemon=True);worker.start()
+            try:
+                until=time.monotonic()+5
+                while not ready.exists() and time.monotonic()<until:time.sleep(.01)
+                self.assertTrue(ready.exists())
+                with self.bot.job_lock():child,=self.bot._worker_ai_activity['media_children']
+                self.request('/cancel '+job['_queue_id']);worker.join(5)
+                self.assertFalse(worker.is_alive());self.assertIsNotNone(child.returncode)
+                self.assertEqual(downloaded,['first-fixture']);self.assertEqual(consumed,[]);absorb.assert_not_called()
+                notices=str(self.bot.send.call_args_list)
+                self.assertIn('Job cancelled',notices);self.assertNotIn("Couldn't study",notices)
+                self.assertEqual(self.bot.journal.pending(),[])
+            finally:
+                if 'child' not in locals():
+                    with self.bot.job_lock():cleanup=tuple((self.bot._worker_ai_activity or {}).get('media_children',()))
+                else:cleanup=(child,)
+                for process in cleanup:
+                    if process.poll() is None:process.kill()
+                    process.wait(timeout=5)
+                self.bot.jobs.put(None);worker.join(5)
+        self.kill.assert_not_called()
+
+    def test_cancelled_native_frame_read_is_not_reported_as_empty_decoding(self):
+        import time
+        e=self.editor
+        job=self.submit(name="Blocked frame reader")
+        ready=self.folder/'reader-ready';frames=[];completed=[]
+        original=e._TrackedPopen
+        code=f'from pathlib import Path;import time;Path({str(ready)!r}).touch();time.sleep(30)'
+        def substitute(cmd,*a,**kw):
+            if cmd[0]==sys.executable and '-pix_fmt' in cmd:
+                cmd=[sys.executable,'-I','-c',code]
+            return original(cmd,*a,**kw)
+        def work(item):
+            frames.extend(e.ffmpeg_frames('fixture-never-read',16,16));completed.append(True)
+        with mock.patch.object(e,'FFMPEG',sys.executable),mock.patch.object(e.subprocess,'Popen',side_effect=substitute):
+            worker=self.start_worker(work)
+            try:
+                until=time.monotonic()+5
+                while not ready.exists() and time.monotonic()<until:time.sleep(.01)
+                self.assertTrue(ready.exists())
+                with self.bot.job_lock():child,=self.bot._worker_ai_activity['media_children']
+                self.request('/cancel '+job['_queue_id']);self.bot.jobs.put(None);worker.join(5)
+                self.assertFalse(worker.is_alive());self.assertIsNotNone(child.returncode)
+                self.assertEqual(frames,[]);self.assertEqual(completed,[])
+                self.assertIn('Job cancelled',str(self.bot.send.call_args_list))
+            finally:
+                if 'child' not in locals():
+                    with self.bot.job_lock():cleanup=tuple((self.bot._worker_ai_activity or {}).get('media_children',()))
+                else:cleanup=(child,)
+                for process in cleanup:
+                    if process.poll() is None:process.kill()
+                    process.wait(timeout=5)
+                self.bot.jobs.put(None);worker.join(5)
+        self.kill.assert_not_called()
+
+    def test_unreapable_cancelled_native_handle_fails_closed_before_next_job(self):
+        e=self.editor
+        first=self.submit(name="Unreapable fixture")
+        next_job=self.submit(name="Waiting preserved")
+        entered=threading.Event();errors=[];processed=[]
+        # Only a synthetic process handle models an OS terminate/wait failure.
+        child=mock.Mock();child.poll.return_value=None;child.kill.side_effect=OSError('fixture kill fault')
+        child.wait.side_effect=subprocess.TimeoutExpired('fixture',5)
+        def work(item):
+            processed.append(item['_queue_id'])
+            if item['_queue_id']==first['_queue_id']:
+                with self.bot.job_lock():e._WORKER_AI.activity['media_children'].add(child)
+                entered.set();self.bot.cancel_flag.wait(5);raise e.Cancelled()
+        self.bot.run_job=work
+        def run():
+            try:self.bot.worker()
+            except RuntimeError as err:errors.append(str(err))
+        worker=threading.Thread(target=run,daemon=True);worker.start()
+        try:
+            self.assertTrue(entered.wait(5));self.request('/cancel '+first['_queue_id']);worker.join(5)
+            self.assertFalse(worker.is_alive());self.assertEqual(processed,[first['_queue_id']])
+            self.assertEqual(errors,['Cancelled native media child not reaped'])
+            self.assertTrue(child.kill.called);child.wait.assert_called_once()
+            self.assertEqual([j['_queue_id'] for j in JobJournal(self.bot.journal.path).pending()],[next_job['_queue_id']])
+            self.assertIn('could not be verified stopped',str(self.bot.send.call_args_list))
+            self.kill.assert_not_called()
+        finally:self.bot.jobs.put(None);worker.join(5)
+
     def test_running_cancel_cannot_cross_next_job_or_resume_after_restart(self):
         first=self.submit(name="Cancel current")
         second=self.submit(name="Keep second")
@@ -507,17 +914,37 @@ b.worker()
             bot.send = mock.Mock()
             job = bot.journal.add(dict(chat=1, items=[], text="request"))
             bot.journal.claim(job["_queue_id"])
+            committed = dict(job)
             job["stage"] = "render"
             bot.mark_running(job, "render")
             bot.recover_after_crash()
             bot.restore_jobs()
             self.assertEqual(bot.jobs.qsize(), 1)
-            self.assertEqual(bot.jobs.get_nowait(), job)
+            self.assertEqual(bot.jobs.get_nowait(), committed)
+            self.assertEqual(json.loads(editor.CRASH_GUARD.read_text())["last_stage"],"render")
             bot.journal.finish(job["_queue_id"])
             bot.mark_running(job, "render")
             bot.recover_after_crash()
             bot.restore_jobs()
             self.assertTrue(bot.jobs.empty())
+
+    def test_legacy_marker_without_job_id_still_recovers_one_copy(self):
+        import editor_ai as editor
+        with tempfile.TemporaryDirectory() as folder, \
+             mock.patch.object(editor,"RUNNING_JOB",Path(folder)/"running.json"), \
+             mock.patch.object(editor,"CRASH_GUARD",Path(folder)/"guard.json"), \
+             mock.patch.object(editor,"CACHE",Path(folder)),mock.patch.object(editor,"apply_crash_guard"):
+            bot=editor.Bot.__new__(editor.Bot)
+            bot.cfg={"chats":{}};bot.jobs=queue.Queue();bot.send=mock.Mock()
+            bot.journal=JobJournal(Path(folder)/"jobs.sqlite3")
+            bot.mark_running(dict(chat=1,text="legacy",items=[]),"render")
+            bot.recover_after_crash()
+            bot.recover_after_crash()
+            bot.restore_jobs()
+            self.assertEqual(bot.jobs.qsize(),1)
+            restored=bot.jobs.get_nowait()
+            self.assertEqual(restored["text"],"legacy")
+            self.assertTrue(bot.journal.contains(restored["_queue_id"]))
 
 
 if __name__ == "__main__":
@@ -702,6 +1129,70 @@ time.sleep(60)
         self.assertEqual([c.args[1]['file_id'] for c in bot.learn_reference.call_args_list],['file-1','file-2'])
         self.assertEqual(bot.journal.pending()[0]['album_done'],2)
 
+    def test_process_kill_after_album_commit_does_not_replay_completed_member(self):
+        # The diagnostic running marker is written BEFORE learning each member;
+        # the journal commits progress AFTER learning. Kill at that exact gap.
+        first=self.bot()
+        first.dispatch_update(self.update(1,'ref'))
+        first.dispatch_update(self.update(2))
+        first.flush_albums(force=True)
+        admitted=first.jobs.get_nowait()
+        script="""from pathlib import Path
+import sys,time,threading
+import editor_ai as e
+b=e.Bot.__new__(e.Bot)
+b.cfg={'owner':1,'owner_chat':1,'chats':{}};b.allowed=set();b.pair_code=None
+b.journal=e.JobJournal(Path(sys.argv[1]));b.cancel_flag=threading.Event()
+b.send=lambda *a,**k:None
+b.learn_reference=lambda chat,item:None  # no media, just the completed member boundary
+job=b.journal.pending()[0]
+assert b.journal.claim(job['_queue_id'])
+update=b.journal.update
+def persist(job):
+    ok=update(job)
+    assert ok and job['album_done']==1
+    print('COMMITTED',flush=True)
+    time.sleep(60)
+    return ok
+b.journal.update=persist
+b.run_job(job)
+"""
+        data=self.folder/'data'
+        env=dict(os.environ,EDITOR_DATA=str(data),EDITOR_AI='off',EDITOR_VISION='off',
+                 PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+        proc=subprocess.Popen([sys.executable,'-c',script,str(self.path)],env=env,stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE,text=True)
+        ready=threading.Event()
+        def read():
+            for line in proc.stdout:
+                if line.strip()=='COMMITTED':
+                    ready.set()
+                    return
+        reader=threading.Thread(target=read,daemon=True);reader.start()
+        try:
+            self.assertTrue(ready.wait(15),"album member did not commit")
+        finally:
+            proc.kill();proc.communicate(timeout=10);reader.join(2)
+        cache=data/'.editor_cache'
+        marker=cache/'running_job.json'
+        self.assertEqual(json.loads(marker.read_text(encoding='utf-8'))['job'].get('album_done',0),0)
+        self.assertEqual(JobJournal(self.path).pending()[0]['album_done'],1)
+        restarted=self.bot()
+        with mock.patch.object(self.e,'RUNNING_JOB',marker), \
+             mock.patch.object(self.e,'CRASH_GUARD',cache/'guard.json'), \
+             mock.patch.object(self.e,'CACHE',cache),mock.patch.object(self.e,'apply_crash_guard'):
+            restarted.recover_after_crash()
+            restarted.restore_jobs()
+            job=restarted.jobs.get_nowait()
+            self.assertEqual(job['_queue_id'],admitted['_queue_id'])
+            self.assertEqual(job['album_done'],1)
+            self.assertTrue(restarted.journal.claim(job['_queue_id']))
+            restarted.learn_reference=mock.Mock()
+            restarted.run_job(job)
+            self.assertEqual([x.args[1]['file_id'] for x in restarted.learn_reference.call_args_list],['file-2'])
+            self.assertEqual(restarted.journal.pending()[0]['album_done'],2)
+            self.assertTrue(restarted.jobs.empty())
+
     def test_invalid_album_caption_does_not_render_partial_edit(self):
         bot=self.bot()
         bot.dispatch_update(self.update(1,'from 1:90'))
@@ -756,6 +1247,80 @@ time.sleep(60)
         self.assertEqual([x['items'][0]['file_id'] for x in jobs],['file-1','file-2','file-3'])
         self.assertTrue(jobs[0]['album_split'])
         self.assertFalse(bot.album_pending())
+
+    def test_failed_ordinary_admission_does_not_ack_even_if_warning_unavailable(self):
+        bot=self.bot()
+        bot.cfg['offset']=1
+        # A plain video (not an album) exercises normal enqueue/submit_job.
+        update=self.update(12,'8s fast')
+        del update['message']['media_group_id']
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute("CREATE TRIGGER reject_job BEFORE INSERT ON jobs BEGIN SELECT RAISE(FAIL,'blocked'); END")
+        polls=[]
+        class StopPoll(BaseException):
+            pass
+        def transport(method,**kw):
+            if method=='getMe': return {'username':'fixture'}
+            if method=='setMyCommands': return True
+            if method=='getUpdates':
+                polls.append(kw.get('offset'))
+                if len(polls)>1: raise StopPoll()
+                return [update]
+            raise AssertionError('unexpected transport')
+        bot.call=mock.Mock(side_effect=transport)
+        bot.send=mock.Mock(return_value=None)  # Telegram warning not acknowledged.
+        cache=self.folder/'runtime';cache.mkdir()
+        with mock.patch.multiple(self.e,CACHE=cache,AI_MODE='off'), \
+                mock.patch.object(self.e,'bootstrap_reference_knowledge'),mock.patch.object(self.e,'prune_work'), \
+                mock.patch.object(bot,'recover_after_crash'), \
+                mock.patch.object(self.e,'apply_crash_guard',return_value=[]),mock.patch('threading.Thread'), \
+                mock.patch('faulthandler.enable'),mock.patch.dict(sys.modules,{'torch':None,'onnxruntime':None}), \
+                mock.patch.dict(os.environ,EDITOR_PUBLIC_HQ='0'):
+            try:
+                with self.assertRaises(self.e.JobPersistenceError):
+                    bot.run()
+            finally:
+                bot._fh.close()
+        # The old implementation polled a second time with offset=13 although
+        # the update had never entered the durable queue.
+        self.assertEqual(polls,[1])
+        self.assertEqual(bot.cfg['offset'],1)
+        self.assertEqual(bot.journal.pending(),[])
+        self.assertTrue(bot.jobs.empty())
+        self.assertTrue(any('could not save' in str(c.args[1]).lower() for c in bot.send.call_args_list))
+        with closing(sqlite3.connect(self.path)) as db,db:
+            self.assertEqual(db.execute('SELECT count(*) FROM accepted').fetchone()[0],0)
+            db.execute('DROP TRIGGER reject_job')
+        restarted=self.bot()
+        restarted.dispatch_update(update)
+        restarted.dispatch_update(update)
+        self.assertEqual(restarted.jobs.qsize(),1)
+        queued=restarted.jobs.get_nowait()
+        self.assertEqual(queued['items'][0]['file_id'],'file-12')
+        self.assertEqual(queued['text'],'8s fast')
+        self.assertEqual(restarted.journal.pending(),[queued])
+
+    def test_uncertain_ordinary_commit_restarts_exactly_once_even_if_warning_raises(self):
+        bot=self.bot()
+        update=self.update(12,'8s fast')
+        del update['message']['media_group_id']
+        commit=bot.journal.add
+        def uncertain(*args,**kwargs):
+            self.assertIsNotNone(commit(*args,**kwargs))
+            raise OSError('simulated lost commit confirmation')
+        with mock.patch.object(bot.journal,'add',side_effect=uncertain), \
+             mock.patch.object(bot,'send',side_effect=OSError('warning transport unavailable')):
+            with self.assertRaises(self.e.JobPersistenceError):
+                bot.dispatch_update(update)
+        self.assertTrue(bot.jobs.empty())
+        committed=JobJournal(self.path).pending()
+        self.assertEqual(len(committed),1)
+        restarted=self.bot()
+        restarted.restore_jobs()
+        restarted.dispatch_update(update)
+        self.assertEqual(restarted.jobs.qsize(),1)
+        self.assertEqual(restarted.jobs.get_nowait(),committed[0])
+        self.assertEqual(restarted.journal.pending(),committed)
 
     def test_failed_album_admission_stops_the_poll_before_advancing_offset(self):
         bot=self.bot()

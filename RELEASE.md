@@ -1,6 +1,14 @@
-# EditorAI 9.40-dev review release
+# EditorAI 10.0.1-dev, Windows Director preview
 
-## 9.40 Windows startup and status window
+Use the [Windows pilot instructions](START_HERE.md) and start_v10.bat. This is a separate preview. It keeps data schema 1 and bootstrap 3. It does not replace the managed build or change its pinned selection.
+
+Added verified starter music, subject folders, campaign titles, mood-aware auditioning, camera and transition treatments, receipt-bound ratings, queue controls and file-level mismatch diagnostics. Optional face models use the OpenCV Zoo installer. Current testing uses CPU renders and simulated Telegram responses. Windows GPU and live owner delivery still need confirmation.
+
+The rest of this file covers previous launcher versions.
+
+# EditorAI 10.0-dev review release
+
+## 10.0 Windows startup and status window
 
 Stop the old bot first with /stopbot in Telegram. Extract the entire new ZIP to a trusted local folder once. Engine updates leave the launcher in place, so the status window needs this launcher. If already paired, open the new start_editor_bot.bat and approve UAC with the same account. First-time users run setup_editor_bot.bat once. The window you opened stays visible as a read-only status window. It shows startup stages, the active version, Telegram reachability and launcher messages, with live progress in the title bar. The bot runs in a separate hidden process. Clicking, selecting text, Pause, Ctrl+C or closing the window only affect the window, never the bot or an edit. Close it at any time. Double-click start_editor_bot.bat again to reopen it. No administrator prompt appears while the bot runs. Background startup failures still appear in a Windows dialog. The editor and its tools inherit administrator rights.
 
@@ -8,9 +16,9 @@ Use /diagnostics for the launcher version, model issue and last failure. Use /st
 
 If the local model cannot be verified, the editor warns the owner and continues with audio, motion and technical evaluation. It skips Qwen reasoning and visual review. After repairing the model, send /ai on and retry. Never clear a model pin without checking the replacement's provenance.
 
-[All review branches](https://github.com/awadaad/lplplwok/branches) · [This build](https://github.com/awadaad/lplplwok/tree/builds/9.40-dev)
+[All review branches](https://github.com/awadaad/lplplwok/branches) · [This build](https://github.com/awadaad/lplplwok/tree/builds/10.0-dev)
 
-Engine 9.40.0-dev. Download the ZIP from this branch or clone this branch into a fresh user directory. The root commit contains the editor, studio modules, Telegram supervisor, dependency definitions, tests, procedural fixture generators and documentation. SHA256SUMS inventories every other tracked file. Verify with `sha256sum -c SHA256SUMS` on a byte-preserving checkout. Bootstrap protocol 3 requires the [new launcher](UPDATES.md). It reuses 9.29 configuration and supports verified installed protocol 1 and 2 engines.
+Engine 10.0.0-dev. Download the ZIP from this branch or clone this branch into a fresh user directory. The root commit contains the editor, studio modules, Telegram supervisor, dependency definitions, tests, procedural fixture generators and documentation. SHA256SUMS inventories every other tracked file. Verify with `sha256sum -c SHA256SUMS` on a byte-preserving checkout. Bootstrap protocol 3 and data schema 1 are unchanged. Keep old managed builds immutable. Use the [new launcher](UPDATES.md) from the full verified ZIP once to receive stable supervisor improvements and the current repository identity; installing an engine alone does not replace an older extracted launcher. Existing pairing, settings, pins and verified installations carry over. A new version is available to managed auto-update only after exact release verification and publication. This development version is not a claim of expert-human preference.
 
 ## Installation and verification
 
@@ -39,7 +47,7 @@ This release includes the dual publisher. Advance the engine, compatibility file
 
 Use Python 3.12 with Git, FFmpeg, detect-secrets 1.5.0 and authenticated GitHub CLI access. Run `python publish_review.py` for local checks. The production release entry point is `python publish_review.py --publish`. Run it for every complete build. No background service or GitHub Actions runner is required.
 
-The publisher stages only reviewed files, generates SHA256SUMS, scans and verifies a clean export, installs dependencies in a temporary environment and runs diagnostics, tests and renders. It records the initial remote refs and checks them again after the gate. From the reviewed 9.27 main promotion onward each release promotion must promote a newer, parentless builds/* snapshot with identical contents. Verified development updates also fast-forward main at the owner's request. Exact approved first-parent development ranges are recorded in DEV_RANGES before release; unknown changes stop publication. A normal release uses one atomic Git push for the new version and a two-parent main commit. Servers without atomic support fail closed.
+The publisher stages only reviewed files, generates SHA256SUMS, scans and verifies a clean export, installs dependencies in a temporary environment and runs diagnostics, tests and renders. The package verifier enforces the same existing source limits as the managed GitHub download: at most 256 regular Git blobs and 16,000,000 total uncompressed blob bytes, including SHA256SUMS. A staged package outside either bound is rejected before the runtime gate or publication, rather than producing a version the launcher cannot retrieve. These limits do not include installed runtimes, caches, data or models. They are unchanged from the launcher download contract. It records the initial remote refs and checks them again after the gate. From the reviewed 9.27 main promotion onward each release promotion must promote a newer, parentless builds/* snapshot with identical contents. Verified development updates also fast-forward main at the owner's request. Exact approved first-parent development ranges are recorded in DEV_RANGES before release; unknown changes stop publication. A normal release uses one atomic Git push for the new version and a two-parent main commit. Servers without atomic support fail closed.
 
 A rerun checks an already published pair without moving either ref. If only the exact target snapshot exists, a rerun can complete its missing promotion after all checks. Changed contents under a published version, missing historical refs, unexpected main history, a rejected push or an unverified response require investigation. Compare git ls-remote --heads with the GitHub commit and tree API before retrying. Never reset remote history or weaken branch protections. A successful report requires GitHub verification of both commit IDs, parent lists and the common tree including every manifest entry.
 

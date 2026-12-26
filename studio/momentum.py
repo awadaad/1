@@ -24,11 +24,13 @@ def attacks(music, length, rate):
                     (rise[strong] > rise[np.minimum(n - 1, strong + 1)])]
     ranked = maxima[np.argsort(-rise[maxima])]
     for i in transient_mask(level, ranked, hop / rate):
-        if any(abs(i-j) < 16 for j,_ in events):
-            continue
         j = i
         while j > max(0,i-5) and level[j-1] > prior[i] + .25*rise[i]:
             j -= 1
+        # Suppress nearby attacks on the same reported onset clock. A crest
+        # can move five bins earlier; comparing crest to onset is asymmetric.
+        if any(abs(j-k) < 16 for k,_ in events):
+            continue
         events.append((int(j), float(min(1, rise[i]/peak))))
     return [(j*hop/rate, strength) for j,strength in sorted(events)]
 
@@ -125,7 +127,7 @@ def parse_brief(text):
     blocked = set()
     word = r"(?:dark|cinematic|aura|hard|smooth|sad|emotional|velocity)"
     phrase = rf"{word}(?:\s+(?:and\s+)?{word})*"
-    negative = r"(?:no|without|not)"
+    negative = r"(?:no|without|not|zonder)"
 
     def style(m):
         words = [w for w in m[2].lower().split() if w != 'and']
@@ -226,6 +228,64 @@ def rhythm_report(cuts,fps=30):
                 max_uniform_run=longest)
 
 
+def anticipation_pickup(cuts,strengths,music,length,protected=0.,fps=30,attacks=()):
+    """Breathe into an observed hit without erasing another real hit/phrase.
+
+    This is the one optional early pickup, not a new beat detector. Only
+    actual kick/snare observations on the selected source clock or the
+    separately measured excerpt attacks authorize it. A generated grid's
+    strength, a bar label, or a proposed vocal cue cannot prove a payoff.
+    No cut is retimed and no source excerpt is relocated.
+    """
+    if len(cuts)<=5 or len(strengths)!=len(cuts)-1 or not music or music.get("_unmetered_excerpt"):
+        return cuts,strengths
+    try:
+        from .timing import cut_accent_strengths
+        start=float(music["start"]);period=float(music["period"])
+        if not (np.isfinite([start,period,length,protected,fps]).all()
+                and start>=0 and period>0 and length>0 and fps>0
+                and np.isfinite(cuts).all() and np.all(np.diff(cuts)>0)):
+            return cuts,strengths
+        # Reuse the final-render frame-clock and full-track RMS validation.
+        # Do not let beat tracker weights alone authorize an extra creative
+        # hold. Do protect a prior strong beat whose exact source pair exists.
+        percussion_only=dict(music,beats=[])
+        payoff=cut_accent_strengths(percussion_only,cuts[:-1],fps,attacks)
+        prior=(cut_accent_strengths(music,cuts[:-1],fps,attacks)
+               if music.get("beats_abs") is not None and music.get("strength_abs") is not None else payoff)
+        section_rows=[(float(a),float(b),label) for a,b,label in (music.get("sections") or ())]
+        phrases=music.get("phrases")
+        boundaries=[float(t) for t in (phrases if phrases is not None else ())]
+        boundaries.extend(t for a,b,_ in section_rows for t in (a,b))
+        if music.get("drop") is not None:
+            boundaries.append(float(music["drop"]))
+        if not np.isfinite(boundaries).all():
+            return cuts,strengths
+    except (TypeError,ValueError,KeyError,AttributeError,OverflowError):
+        return cuts,strengths
+    edge_tol=max(1/fps+1e-9,.10*period)
+    choices=[]
+    for i in range(2,len(cuts)-2):
+        a,b,c=cuts[i-2:i+1]
+        if not (b>protected and c<=length*.65 and c-a<=1.8):
+            continue
+        # A pickup must not hold across a distinct existing phrase/section
+        # boundary or slow an already measured build. End AT a payoff edge
+        # without removing that edge itself.
+        if (any(abs(b-t)<=edge_tol or a+edge_tol<t<c-edge_tol for t in boundaries)
+                or any(label=="build" and lo<=b<hi for lo,hi,label in section_rows)):
+            continue
+        before,after=prior[i-1],payoff[i]
+        if before>=.5 or after<.5:
+            continue
+        choices.append((after-.2*before,-i,i-1))
+    if not choices:
+        return cuts,strengths
+    removed=max(choices)[2]
+    return ([x for i,x in enumerate(cuts) if i!=removed],
+            [g for i,g in enumerate(strengths) if i!=removed])
+
+
 def shape_rhythm(cuts,strengths,period,sections=(),phrases=(),drop=None,protected=0.,fps=30):
     """Create contrast in mechanically uniform runs without inventing cuts.
 
@@ -289,3 +349,80 @@ def shape_rhythm(cuts,strengths,period,sections=(),phrases=(),drop=None,protecte
         return cuts,strengths,dict(before=before,after=before,holds=[])
     audit["after"]=after
     return new,weights,audit
+
+
+def corrections(history, note):
+    """Keep only recognized corrections from the last eight ratings."""
+    vocabulary = {"too fast":"slow", "slower":"slow", "too slow":"fast", "faster":"fast",
+                  "too many flashes":"no_flash", "no flashes":"no_flash", "less flashing":"no_flash",
+                  "too much glow":"no_glow", "no glow":"no_glow"}
+    return (history + [vocabulary.get(note.casefold().strip().rstrip(".!"), "")])[-8:]
+
+
+def learned_defaults(history):
+    votes = history[-8:]
+    result = {k:True for k in ("no_flash","no_glow") if votes.count(k)>=2}
+    diff = votes.count("fast") - votes.count("slow")
+    if abs(diff)>=2:
+        result["pace"] = "fast" if diff>0 else "slow"
+    return result
+
+
+def apply_defaults(opts, prefs):
+    if any(opts.get(k) for k in ("ref_style","style_profile","template")):
+        return {}
+    applied = {}
+    learned = prefs.get("learned_defaults") or {}
+    if (opts.get("pace") in (None,"auto") and not opts.get("preset") and not opts.get("intent")
+            and learned.get("pace") in ("slow","fast")):
+        applied["pace"] = learned["pace"]
+    requested = {"no_flash":opts.get("flicker"),
+                 "no_glow":opts.get("aura_on") or opts.get("intent")=="aura"}
+    for k in ("no_flash","no_glow"):
+        if (learned.get(k) is True and k not in opts and not requested[k]
+                and k[3:] not in (opts.get("_music_brief") or "").lower()):
+            applied[k] = True
+    opts.update(applied)
+    return applied
+
+
+def payoffs(energy, threshold, drop):
+    """Reserve the musical drop before spacing secondary climaxes."""
+    n = len(energy)
+    if not n:
+        return []
+    chosen = [drop] if drop is not None else []
+    if np.ptp(energy) < 1e-5:
+        return chosen or [round((n-1)*.7)]
+    for i in sorted(range(n), key=lambda k:-energy[k]):
+        if energy[i]<threshold:
+            break
+        if all(abs(i-j)>=3 for j in chosen):
+            chosen.append(i)
+    return sorted(chosen)
+
+
+def build_drop_cascade(cuts,strengths,drop_t,period,*,blueprint,duration,fps,events):
+    """Insert at most two real percussion pickups after a drop with enough space."""
+    if blueprint['clean_cut_ratio']>.82 or not events or not period:
+        return cuts,strengths
+    b=list(cuts)
+    weights=list(strengths)
+    margin=max(.24,7/fps,period*.53)
+    added=0
+    for at,value in sorted(events,key=lambda e:-e[1]):
+        t=round(at*fps)/fps
+        if value<.67 or not drop_t<t<min(duration,drop_t+3*period): continue
+        idx=int(np.searchsorted(b,t))
+        if idx and idx<len(b) and min(t-b[idx-1],b[idx]-t)>=margin:
+            b.insert(idx,t)
+            weights.insert(idx,float(value))
+            added+=1
+            if added==2: break
+    return b,weights
+
+
+def apply_contrast_holds(cuts,strengths,period,*,drop_t,blueprint,sections,phrases,protected,fps):
+    if blueprint['clean_cut_ratio']<.85:
+        return cuts,strengths,None
+    return shape_rhythm(cuts,strengths,period,sections,phrases,drop_t,protected,fps)

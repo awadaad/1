@@ -143,6 +143,37 @@ def _coverage(bounds, transform, w, h):
     return max(0., min(1., inside/area)), float(width), float(height)
 
 
+def transition_region_loss(bounds, output_size, source_size, clean, effects):
+    """Prove that a normally framed region lies outside every actual shutter view.
+
+    This is geometric evidence about a source region, not semantic identity.
+    Enlarge its bounds conservatively and abstain if a reflected border could
+    substitute another view, the normal camera is already clipped, or any of
+    the actual shutter samples can show the region.
+    """
+    w,h=output_size; sw,sh=source_size
+    if not effects or len(clean)!=len(effects):return None
+    x,y,r,b=map(float,bounds)
+    pad=max(2.,.05*max(r-x,b-y))
+    region=(x-pad,y-pad,r+pad,b+pad)
+    if not (0<=region[0]<region[2]<=sw and 0<=region[1]<region[3]<=sh):return None
+    viewport=np.float32([[[0,0],[w-1,0],[w-1,h-1],[0,h-1]]])
+    retained=[];lost=[]
+    for normal,effect in zip(clean,effects):
+        if not (np.isfinite(normal).all() and np.isfinite(effect).all()):return None
+        keep,width,height=_coverage(region,normal,w,h)
+        if keep<.96 or width<.2*w or height<.08*h:return None
+        retained.append(keep)
+        if abs(np.linalg.det(effect[:,:2]))<1e-8:return None
+        mapped=cv2.transform(viewport,cv2.invertAffineTransform(effect))[0]
+        if (mapped[:,0].min()<1 or mapped[:,1].min()<1 or
+                mapped[:,0].max()>sw-2 or mapped[:,1].max()>sh-2):return None
+        visible,_,_=_coverage(region,effect,w,h)
+        if visible>1e-4:return None
+        lost.append(visible)
+    return dict(clean_min=round(min(retained),6),effect_max=round(max(lost),6),samples=len(effects))
+
+
 def review(layer, output_size, source_size, samples, evidence):
     """Retain the tightest readable framing that reliably recovers lost content.
 
@@ -340,3 +371,17 @@ def rejected_foregrounds(plan):
             p.pop("layered_treatment",None)
             p["layer_review"]=dict(review,decision="clean fallback",rerendered=bool(review.get("applied")))
     return rerender
+
+
+def spring_smooth_centers(centers, fps=60):
+    """Zero-phase damped tracking with no blending across large subject jumps."""
+    v=np.asarray(centers,dtype=float)
+    if v.ndim!=1 or not np.isfinite(v).all() or fps<=0:
+        raise ValueError("Invalid tracking controls")
+    out=v.copy()
+    alpha=1-math.exp(-22/fps)
+    for part in np.split(out,1+np.flatnonzero(abs(np.diff(v))>.13)):
+        for path in (part,part[::-1]):
+            for i in range(1,len(path)):
+                path[i]=alpha*path[i]+(1-alpha)*path[i-1]
+    return np.clip(out,np.maximum(0.,v-.025),np.minimum(1.,v+.025))

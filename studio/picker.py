@@ -31,13 +31,31 @@ def direction(brief, motion, reference_bpm, trends):
             genres=['hip hop','trap']
         else:
             genres=['electronic','rock'] if target>.55 else ['cinematic','ambient']
+    # Prioritize the requested emotional job over a technical preset family.
+    # A quiet watch reveal and a comeback can both be "cinematic".
+    tags=[]
+    if re.search(r'\b(luxury|quiet|fragrance|perfume|jewelry|elegant|minimal|precision)\b',text) and not hard:
+        target=.27
+        tags=['luxury','minimal','quiet','ambient']
+        genres=['ambient','electronic']+genres
+    elif re.search(r'\b(tribute|emotional|legacy|comeback|inspiring|memories|sad|nostalgic)\b',text):
+        target=.36
+        tags=['emotional','legacy','build','orchestral']
+        genres=['orchestral','piano']+genres
+    elif re.search(r'\b(smooth|dance|fashion|groove|funk|rhythmic|flow|disco|runway)\b',text):
+        target=.63
+        tags=['smooth','flow','house','funk']
+        genres=['house','funk','electronic']+genres
+    elif hard or re.search(r'\b(football|basketball|fitness|gym|car|racing|dark aura|impact|boxing|hype)\b',text):
+        target=max(.82,target)
+        tags=['impact','aggressive','sports','industrial']
     for row in trends[:6]:
         if row.get('channels',0)>=2 and (row.get('newest_days') or 0)<=90 and row.get('newest_days') is not None:
             genres.extend(g for g in GENRES if g in row['title'].lower())
     bpm=72+86*target
     if isinstance(reference_bpm,(float,int)) and 60<=reference_bpm<=200:
         bpm=.75*bpm+.25*reference_bpm
-    return dict(genres=list(dict.fromkeys(genres))[:4],energy=target,bpm=round(bpm))
+    return dict(genres=list(dict.fromkeys(genres))[:4],energy=target,bpm=round(bpm),intent_tags=tags)
 
 
 def trend_fit(text,trends):
@@ -50,7 +68,13 @@ AUDIO_EXT = frozenset((".mp3",".wav",".flac",".m4a",".ogg",".opus",".aac",".aiff
 
 def library_path(cache):
     """The owner authorizes this folder once; historical downloads are excluded."""
-    return Path(os.getenv("EDITOR_MUSIC_LIBRARY") or Path(cache).parent/"music-library")
+    if os.getenv("EDITOR_MUSIC_LIBRARY"):
+        return Path(os.environ["EDITOR_MUSIC_LIBRARY"])
+    owner=Path(cache).parent/"music-library"
+    originals=os.getenv("EDITOR_ORIGINALS_LIBRARY")
+    if originals and os.getenv("EDITOR_NO_STARTER_BEAT")!="1" and not inventory(owner):
+        return Path(originals)
+    return owner
 
 
 def normal_name(value):
@@ -133,6 +157,97 @@ def audible_excerpt(mus, start, seconds):
     return bool(np.any(np.isfinite(window) & (window >= -55)))
 
 
+def rms_needs_meter(energy,style):
+    """Same timed-brief admission requirement for ranking and audition."""
+    style=style or {}
+    return energy>=.8 or (style.get('rate') or 0.)>3.5 or bool(style.get('require_metered'))
+
+
+def rms_backed_window(mus,seconds,sample_rate=48000,*,exact_start=None,prefer_metered=False):
+    """One bounded legal alternate from complete measured RMS bins.
+
+    This is used only when all existing section candidates are inaudible.
+    Require a majority of measured bins, an audible opening and at least
+    a second of consecutive audible evidence, with no unexplained silence
+    longer than one second. Unlike a known structural build, an isolated
+    pulse or long unknown hole cannot justify rescue.
+    No rhythm, chorus, lyric or drop inferred from power alone.
+    On replay, validate the locked sample without looking elsewhere.
+    Timed briefs rank genuinely supported metered intervals first.
+    If none qualify, retain the best RMS-only interval solely so the
+    audition gate can report why it is unsuitable.
+    """
+    dur=float(mus["dur"])
+    seconds=float(seconds)
+    if not (math.isfinite(dur) and math.isfinite(seconds) and 1.<=seconds<=dur and sample_rate>0):
+        return None
+    rms=np.asarray(mus["rms"],dtype=float)
+    if rms.ndim!=1:
+        return None
+    # Automatic auditions decode at most the first 240 seconds; never
+    # rank an unmeasured or out-of-bounds section.
+    bins=min(len(rms),math.floor(dur*2+1e-7),480)
+    last=math.floor((dur-seconds)*sample_rate+1e-6)
+    if last<0 or bins<2:
+        return None
+    if exact_start is None:
+        starts={round(i*.5*sample_rate) for i in range(bins) if round(i*.5*sample_rate)<=last}
+        starts.add(last)  # legal fractional tail, if its full bins are measured
+    else:
+        try:
+            value=float(exact_start)
+            if not math.isfinite(value):
+                return None
+            sample=round(value*sample_rate)
+        except (TypeError,ValueError,OverflowError):
+            return None
+        if not (0<=sample<=last and abs(sample/sample_rate-value)<=1e-6):
+            return None
+        starts={sample}
+    best=None
+    for sample in sorted(starts):
+        start=sample/sample_rate
+        lo=math.ceil(2*start-1e-7)
+        hi=math.floor(2*(start+seconds)+1e-7)
+        if not (0<=lo<hi<=bins and hi-lo>=2):
+            continue
+        observed=rms[lo:hi]
+        if not np.isfinite(observed).all():
+            continue
+        audible=observed>=-55.
+        n=int(audible.sum())
+        if (n*2<len(observed) or not np.any(audible[:2])
+                or not np.any(audible[:-1]&audible[1:])
+                or np.any(~audible[:-2]&~audible[1:-1]&~audible[2:])):
+            continue
+        coverage=n/len(observed)
+        meter=bool(prefer_metered and measured_beat_support(mus,start,seconds))
+        score=(meter,coverage,n,-sample)
+        if best is None or score>best[0]:
+            best=(score,dict(start=start,score=coverage,
+                why=f"RMS-backed alternate ({n}/{len(observed)} measured audible bins; structural timing unverified)",
+                section_evidence="rms-backed"))
+    return None if best is None else best[1]
+
+
+def measured_beat_support(mus,start,seconds):
+    """Actual onset-strength pairs inside measured audio, not a fallback grid."""
+    times=np.asarray(mus.get("beats_abs",[]),dtype=float)
+    gains=np.asarray(mus.get("strength_abs",[]),dtype=float)
+    rms=np.asarray(mus.get("rms",[]),dtype=float)
+    if (times.ndim!=1 or gains.shape!=times.shape or rms.ndim!=1
+            or not len(times) or not len(rms) or not np.isfinite(times).all()
+            or np.any(np.diff(times)<=0)):
+        return False
+    valid=(times>=start)&(times<start+seconds)&np.isfinite(gains)&(gains>=.3)
+    t=times[valid]
+    ix=np.floor(2*t).astype(int)
+    ok=(ix>=0)&(ix<len(rms))
+    t=t[ok];ix=ix[ok]
+    t=t[np.isfinite(rms[ix])&(rms[ix]>=-55.)]
+    return bool(len(t)>=4 and t[-1]-t[0]>=.8 and np.all(np.diff(t)>=.1))
+
+
 def audition(items,profile,trends,seconds,avoid,prepare,fit,style):
     best=None
     report=[]
@@ -147,21 +262,36 @@ def audition(items,profile,trends,seconds,avoid,prepare,fit,style):
             if not audible_excerpt(mus, section['start'], seconds):
                 report.append(dict(title=item['title'],id=item['id'],status='rejected: no audible excerpt evidence'))
                 continue
-            bpm=float(mus['bpm'])
-            delta=min(abs(bpm*k-profile['bpm']) for k in (.5,1,2))
+            rms_only=section.get("section_evidence")=="rms-backed"
+            unmetered=rms_only and section.get("metered") is not True
+            if unmetered and rms_needs_meter(profile['energy'],style):
+                report.append(dict(title=item['title'],id=item['id'],
+                    status="rejected: unmetered RMS alternate does not support requested timed treatment",
+                    start=section['start'],reason=section.get('why','')))
+                continue
+            bpm=None if unmetered else float(mus['bpm'])
+            delta=0. if unmetered else min(abs(bpm*k-profile['bpm']) for k in (.5,1,2))
             context=' '.join(str(item.get(k,'')) for k in ('title','tags','artist')).lower()
             affinity=max((.55/(i+1) for i,g in enumerate(profile['genres']) if g in context),default=0)
-            value=quality+affinity+trend_fit(context,trends)-delta/55
+            tag_match=len(set(normal_name(context).split()).intersection(profile.get('intent_tags',())))
+            fit_tag=min(.85,tag_match*.28)
+            value=quality+affinity+fit_tag+trend_fit(context,trends)-delta/55
             if not math.isfinite(value):
                 report.append(dict(title=item['title'],id=item['id'],status="rejected: invalid section score"))
                 continue
-            confidence="low" if quality<.1 or value<.15 else "measured candidate"
+            confidence="low" if rms_only or quality<.1 or value<.15 else "measured candidate"
             if item['id'] in avoid[-6:]:
                 value-=1.5
+            evidence=dict(section_evidence="rms-backed",metered=not unmetered) if rms_only else {}
+            shown_bpm=None if unmetered else round(bpm)
             report.append(dict(title=item['title'],id=item['id'],status='auditioned',score=round(value,3),
-                               confidence=confidence,start=section['start'],bpm=round(bpm),reason=section.get('why','')))
+                               fit=dict(music=round(float(quality),3),genre=round(affinity,3),brief=round(fit_tag,3),
+                                        tempo_distance=round(delta,2),recent=item['id'] in avoid[-6:]),
+                               confidence=confidence,start=section['start'],bpm=shown_bpm,
+                               reason=section.get('why',''),**evidence))
             if best is None or value>best[0]:
-                best=value,mus,dict(item,section=section['start'],why=section['why'],bpm=round(bpm),fit_confidence=confidence)
+                best=value,mus,dict(item,section=section['start'],why=section['why'],
+                                    bpm=shown_bpm,fit_confidence=confidence,**evidence)
         except (ValueError,KeyError,IndexError,TypeError,OSError,subprocess.SubprocessError) as error:
             report.append(dict(title=item['title'],id=item['id'],status='rejected: '+type(error).__name__))
             continue
@@ -172,7 +302,7 @@ def audition(items,profile,trends,seconds,avoid,prepare,fit,style):
     return None,None
 
 
-def pick(cache,wd,brief,motion,ref_bpm,trends,seconds,avoid,online,prepare,fit,style,progress,seed):
+def pick(cache,wd,brief,motion,ref_bpm,trends,seconds,avoid,online,prepare,fit,style,progress,seed,*,exclude_ids=()):
     """Audition authorized existing recordings, using public metadata only for taste.
     No external audio downloads, synthesis or substitution.
     """
@@ -184,23 +314,62 @@ def pick(cache,wd,brief,motion,ref_bpm,trends,seconds,avoid,online,prepare,fit,s
     def relevance(entry):
         _,row=entry
         text=' '.join(map(str,(row['title'],row['artist'],row['tags']))).casefold()
-        return sum(1/(i+1) for i,g in enumerate(profile['genres']) if g in text)+trend_fit(text,trends)
+        style_matches=set(normal_name(text).split()).intersection(profile.get('intent_tags',()))
+        return (sum(1/(i+1) for i,g in enumerate(profile['genres']) if g in text)
+                +min(.85,len(style_matches)*.28)+trend_fit(text,trends))
     ranked=sorted(rows,key=relevance,reverse=True)
-    # Explore beyond tags (which may be missing or wrong). Reserve eight
-    # auditions for diverse/unrated recordings rather than only popular tracks.
-    rng=random.Random(seed)
-    top=ranked[:12]
-    rest=ranked[12:]
-    rng.shuffle(rest)
-    shortlist=top+rest[:8]
+    # Audition budgets count distinct recording bytes, not filenames.
+    # Otherwise duplicate aliases of one recent/unusable recording can
+    # occupy all twelve relevant and eight exploratory *file* slots.
+    # Full content fingerprints preserve exact recording identity. Keep
+    # scanning bounded (96 ranked + 64 exploratory file probes, at most
+    # twenty actual decodes) so alias-heavy libraries cannot stall a job.
+    progress(f"Finding distinct authorized recordings in {len(rows)} indexed files.")
+    # Failed automatic output verification is not a recent-song taste
+    # penalty. A retry may exclude only exact previously failed recording
+    # bytes; aliases of those bytes must not occupy the new audition budget.
+    excluded={x for x in (exclude_ids or ()) if isinstance(x,str) and re.fullmatch(r"[0-9a-f]{64}",x)}
     seen=set()
-    def clips():
-        for path,row in shortlist:
+    checked=0
+    def collect(entries,target,scan_limit):
+        nonlocal checked
+        result=[]
+        for _ in range(scan_limit):
+            if len(result)>=target:
+                break
+            try:
+                path,row=next(entries)
+            except StopIteration:
+                break
+            checked+=1
+            if checked%24==0:
+                progress(f"Checked {checked} local files; {len(seen)} distinct recording candidates found.")
             try: digest=fingerprint(path)
             except OSError: continue
-            if digest in seen: continue
+            if digest in seen or digest in excluded: continue
             seen.add(digest)
-            yield path,dict(row,id=digest)
-    progress(f"Auditioning up to {len(shortlist)} authorized tracks from {len(rows)} indexed recordings.")
+            result.append((path,dict(row,id=digest)))
+        return result
+
+    # Keep the existing relevant-path order and seeded diverse sampling.
+    # If aliases fill the ranked scan, let distinct exploratory recordings
+    # use the otherwise empty slots, still bounded by the same 20 decodes.
+    remaining=iter(ranked)
+    top=collect(remaining,12,96)
+    rest=list(remaining)
+    random.Random(seed).shuffle(rest)
+    shortlist=top+collect(iter(rest),20-len(top),64)
+    cap_note="; scan bound reached with other files not checked" if len(shortlist)<20 and checked<len(rows) else ""
+    progress(f"Auditioning {len(shortlist)} distinct authorized recordings ({checked} indexed files checked{cap_note}).")
     style=dict(style or {},target_energy=profile['energy'])
-    return audition(clips(),profile,trends,seconds,avoid,prepare,fit,style)
+    return audition(shortlist,profile,trends,seconds,avoid,prepare,fit,style)
+
+
+def resolve_automatic_soundtrack(cache,wd,brief,motion,ref_bpm,trends,seconds,avoid,online,prepare,fit,
+                                 style,progress,seed,*,exclude_ids=(),named_song=None,nomusic=False,
+                                 original=False,category=None,edit_dna=None,style_hint=None,**_):
+    """Research can inform ranking. Only existing, local, owner-authorized recordings can win."""
+    if named_song or nomusic or original:
+        return None,None
+    return pick(cache,wd,brief,motion,ref_bpm,trends,seconds,avoid,online,prepare,fit,style,progress,seed,
+                exclude_ids=exclude_ids)

@@ -22,10 +22,24 @@ def anchor(tau, speed, fps, event, accent):
     return None
 
 
-def tracked_centers(path, tau):
-    """Sample source-space framing once, including holds and reversals."""
+def tracked_centers(path, tau, *, source_width=None, crop_left=0, crop_width=None):
+    """Sample source-space framing once, including holds and reversals.
+
+    Trackers observe the full decoded source, before the active-picture
+    border crop. Convert to the actual integer crop's horizontal coordinates
+    only after source-time interpolation. A full-width crop is an identity.
+    """
     times, centers = zip(*path)
-    return np.interp(tau, times, centers)
+    result=np.interp(tau,times,centers)
+    if source_width is None and crop_width is None:
+        return result
+    if (not all(isinstance(v,(int,np.integer)) and not isinstance(v,(bool,np.bool_))
+                for v in (source_width,crop_left,crop_width))
+            or not 0<crop_width<=source_width or not 0<=crop_left<=source_width-crop_width):
+        raise ValueError("Invalid source crop geometry")
+    if crop_left==0 and crop_width==source_width:
+        return result
+    return np.clip((result*source_width-crop_left)/crop_width,0.,1.)
 
 
 def choose_anchor(tau, speed, fps, options):
@@ -97,6 +111,62 @@ def _beat_evidence(music, fps):
         on_structure = np.isin(frames, np.rint(times[np.isfinite(times)]*fps))
         cue = np.maximum(cue, np.where(on_structure & (weight >= .2), bonus, 0))
     return frames, weight, cue
+
+
+def cut_accent_strengths(music, cuts, fps, attacks=()):
+    """Independent measured accent strength on final cut frames (within one frame).
+
+    Cut scheduler weights can include an opening sentinel, structural bonuses,
+    or invented subdivision weights. They are not measurements. Reuse the
+    matched beat evidence and actual kick/snare or measured attack times.
+    """
+    cut_times = _axis(cuts)
+    out = np.zeros(len(cut_times))
+    if not music or not np.isfinite(fps) or fps <= 0:
+        return out
+    cut_times = np.rint(cut_times * fps) / fps
+    _, strengths, _ = _beat_evidence(music, fps)
+    beats = _axis(music.get('beats'))
+    valid = np.isfinite(beats) & (strengths > 0)
+    observations = list(zip(beats[valid], strengths[valid]))
+    try:
+        start = float(music.get('start', 0.))
+    except (TypeError, ValueError, OverflowError):
+        return out
+    if not np.isfinite(start) or start < 0:
+        return out
+    rms = _axis(music.get('rms'))
+
+    def add(t, weight):
+        try:
+            t, weight = float(t), float(weight)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not (np.isfinite(t) and t >= 0 and np.isfinite(weight) and weight > 0):
+            return
+        source_t = start + t
+        if not np.isfinite(source_t):
+            return
+        if len(rms) and source_t < .5 * len(rms):
+            db = rms[int(source_t * 2)]
+            if not np.isfinite(db) or db < -60:
+                return
+        observations.append((t, min(1., weight)))
+
+    acc = music.get('acc') or {}
+    for row in acc.get('events', ()) or ():
+        if isinstance(row, (tuple, list)) and len(row) >= 3 and row[1] in ('kick', 'snare'):
+            try:
+                add(float(row[0]) - start, row[2])
+            except (TypeError, ValueError, OverflowError):
+                continue
+    for row in attacks or ():
+        if isinstance(row, (tuple, list)) and len(row) >= 2:
+            add(row[0], row[1])
+    for t, weight in observations:
+        mask = np.abs(cut_times - t) <= 1 / fps + 1e-9
+        out[mask] = np.maximum(out[mask], weight)
+    return out
 
 
 def align(plan, paths, infos, music, fps, detect):

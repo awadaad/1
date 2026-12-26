@@ -102,14 +102,18 @@ def run(root, model, require_clean_opener=False):
           freeze_duration=m.get("freeze_duration"),
           mean_join_cost=m["watch"]["mean_cost"],proposal=data["proposal"],
           timeline=data["timeline"],story=data.get("story"),story_alignment=data.get("story_alignment"),
+          creative_evidence=data.get("creative_evidence"),
           story_before_repair=data.get("story_before_repair"),shot_repairs=data.get("shot_repairs"),
           effect_plan=data.get("effect_plan"),review_status=data.get("review_status"),
           visual_votes=data.get("visual_votes")))
-    fields=("duration","fps","ai","music","degraded","style_name","palette","pace","shots","source_review",
+    fields=("duration","fps","ai","music","degraded","creative_evidence","style_name","palette","pace","shots","source_review",
             "story","story_alignment","story_before_repair","shot_repairs","effect_plan","rhythm_contrast","timeline","research","qc")
-    report=dict(result={k:result.get(k) for k in fields},trials=trials,model_calls=calls)
+    report=dict(result={k:result.get(k) for k in fields},trials=trials,model_calls=calls,
+                visual_review_evidence=result["competition"].get("visual_review_evidence"))
     write("render-result.json",report)
     log("REAL RENDER RESULT "+json.dumps(report,default=str))
+    if (result.get("creative_evidence") or {}).get("status")!="directed":
+        log("CREATIVE EVIDENCE WARNING: selected candidate lacks complete rendered story direction")
     if len(trials)!=2 or sum(t["chosen"] for t in trials)!=1:
         failures.append("Expected two completed candidates and one winner")
     if any(not editor.director.preserves_story(t.get("story_before_repair"),t.get("story_alignment")) for t in trials):
@@ -126,7 +130,7 @@ def run(root, model, require_clean_opener=False):
         failures.append("Incorrect frames, unintended sound or degraded output")
     if metrics["av_length_gap_s"]>=.08 or metrics["over_full_scale"]!=0:
         failures.append("Decoded audio/video integrity failure")
-    if result["ai"]!=model or not any(c["valid"] and "creative director" in c["prompt_head"].lower() for c in calls):
+    if result["ai"]!=model or not any(c["valid"] and editor.director.is_story_prompt(c["prompt_head"]) for c in calls):
         failures.append("No genuine response from the creative director")
     if not Path(result["preview"]).is_file() or not Path(result["path"]).is_file():
         failures.append("Missing output")

@@ -52,6 +52,499 @@ class SilenceTests(unittest.TestCase):
                 self.assertFalse(np.any(mix))
 
 
+    def test_selected_original_silent_stream_is_not_a_missing_soundtrack(self):
+        # Actual source and result decode; only the picture plan is controlled.
+        from unittest.mock import patch,Mock
+        from studio import competition
+        import editor_ai as e
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            with_sound=root/'with-silent-track.mp4'; without=root/'without-track.mp4'
+            subprocess.run([e.FFMPEG,'-v','error','-nostdin',
+                '-f','lavfi','-i','testsrc2=size=128x72:rate=30',
+                '-f','lavfi','-i','anullsrc=r=48000:cl=stereo','-t','6',
+                '-c:v','libx264','-threads','1','-c:a','aac',str(with_sound)],check=True)
+            subprocess.run([e.FFMPEG,'-v','error','-nostdin','-i',str(with_sound),
+                            '-an','-c:v','copy',str(without)],check=True)
+            self.assertTrue(e.media_info(str(with_sound))['has_audio'])
+            self.assertFalse(e.media_info(str(without))['has_audio'])
+            def planner(ans,style,length,music,rng,dialogue):
+                self.assertIsNone(music)
+                return ([e.shot(0,.35,1.5,t0=0.,look='none',no_track=True),
+                         e.shot(0,3.2,1.5,t0=1.5,look='none',no_track=True)],[])
+            actual_style=e.make_style
+            def style(*args,**kw):
+                result=actual_style(*args,**kw)
+                result.update(looks=False,grade=False,sharpen=0.,contrast=1.,sat=1.,
+                              grain=0.,vignette=False,glow=0.,end_card=False,loop=True)
+                return result
+            with patch.multiple(e, W=128,H=72,FPS=30,_ENC='libx264',AI_MODE='off',
+                                 set_format=Mock(),CACHE=root,DATA=root,OUT_DIR=root,
+                                 face_detector=Mock(return_value=None),person_segmenter=Mock(return_value=None),
+                                 person_size=Mock(return_value=None),vision_describe=Mock(return_value=None),
+                                 aesthetic_scores=Mock(return_value=None),transcribe=Mock(return_value=([],[],None)),
+                                 automatic_music=Mock(side_effect=AssertionError('unexpected soundtrack')),
+                                 choose_edit_style=Mock(return_value='fixture'),make_style=Mock(side_effect=style),
+                                 plan_montage=Mock(side_effect=planner),review_edit=Mock(return_value={}),
+                                 enforce_identity=Mock(),WATERMARK=''), \
+                 patch.dict(e.AI,{'ok':False}), patch.dict(e.AUDIO_EXTRAS), \
+                 patch.dict(os.environ,EDITOR_SCENES='off',EDITOR_RIFE='off',EDITOR_REPAIR='1'), \
+                 patch.object(e.director,'repair_targets',return_value=[]):
+                results=[]
+                for i,path in enumerate((without,with_sound)):
+                    result=e.render_candidate([str(path)],dict(ai=False,original=True,automusic=False,
+                        inspire=False,mode='montage',length=3.,pace='normal',sfx=False,
+                        captions=False,preview=False),None,root/f'work{i}',out_path=root/f'out{i}.mp4')
+                    metrics=competition.inspect_render(result)
+                    self.assertTrue(metrics['silent'])
+                    self.assertEqual(metrics['frames'],90)
+                    results.append((result,metrics))
+                before,after=results
+                self.assertTrue(before[0]['intentional_silence'])
+                self.assertTrue(after[0]['intentional_silence'],
+                    f"Decoded silent source was penalized: ranks {competition.rank(before[1])} vs {competition.rank(after[1])}")
+                self.assertEqual(competition.rank(before[1]),competition.rank(after[1]))
+                self.assertEqual(before[1]['audio_hash'],after[1]['audio_hash'])
+                proof=after[1]['source_audio_proof']
+                self.assertIs(proof['verified'],True)
+                self.assertIs(proof['has_signal'],False)  # real input is silent
+                self.assertEqual(proof['windows'],2)
+                revised,checked=after[0]['_revise'](1)
+                self.assertEqual(checked['source_audio_proof'],proof)
+                decoded=competition.inspect_render(dict(after[0],path=str(revised),qc=checked,
+                    _source_audio_proof=checked['source_audio_proof']))
+                self.assertEqual(decoded['audio_hash'],after[1]['audio_hash'])
+                self.assertEqual(decoded['source_audio_proof'],proof)
+                # Silent output alone is not authorization. These controls
+                # still render only zero PCM, and no effect or music model.
+                for label,options in (
+                        ('talk',dict(mode='talk')),('sfx',dict(sfx=True)),
+                        ('automatic soundtrack',dict(original=False,automusic=True))):
+                    with self.subTest(label=label), \
+                         patch.object(e,'automatic_music',return_value=(None,None)), \
+                         patch.object(e,'synth_hit',side_effect=AssertionError('unexpected effect')), \
+                         patch.object(e,'synth_whoosh',side_effect=AssertionError('unexpected effect')):
+                        opts=dict(ai=False,original=True,automusic=False,inspire=False,mode='montage',
+                                  length=3.,pace='normal',sfx=False,captions=False,preview=False)
+                        opts.update(options)
+                        other=e.render_candidate([str(with_sound)],opts,None,
+                            root/f'control{label}',out_path=root/f'control{label}.mp4')
+                        metrics=competition.inspect_render(other)
+                        self.assertTrue(metrics['silent'])
+                        self.assertFalse(other['intentional_silence'])
+                        self.assertEqual(competition.rank(metrics)[0],1)
+                        self.assertIsNone(metrics['source_audio_proof'])
+                        if label=='automatic soundtrack':
+                            self.assertIsNotNone(competition.required_soundtrack_issue(metrics))
+                # Actual original-ramp render, with a fractional prior cut:
+                # inspect the very source-time requests used by the writer
+                # and the positions passed into the silent audio interpolation.
+                ramp_duration=1.8
+                def ramp_plan(*args):
+                    return ([e.shot(0,.1,.37,t0=0.,look='none',no_track=True),
+                             e.shot(0,1.3,ramp_duration,t0=.37,look='none',no_track=True,
+                                    ramp=True,ramp_peak=.45,span=ramp_duration*e.ramp_avg(.45)),
+                             e.shot(0,4.2,.83,t0=2.17,look='none',no_track=True)],[])
+                traces=[];positions=[]
+                Reader=e.ShotReader
+                class ClockReader(Reader):
+                    def get(self,tau,*args,**kw):
+                        traces.append(float(tau))
+                        return super().get(tau,*args,**kw)
+                real_positions=e._original_ramp_sample_positions
+                def capture(*args):
+                    sampled=real_positions(*args)
+                    positions.append(sampled.copy())
+                    return sampled
+                with patch.object(e,'plan_montage',side_effect=ramp_plan), \
+                     patch.object(e,'ShotReader',ClockReader), \
+                     patch.object(e,'_original_ramp_sample_positions',side_effect=capture):
+                    ramp_result=e.render_candidate([str(with_sound)],dict(ai=False,original=True,
+                        automusic=False,inspire=False,mode='montage',length=3.,pace='normal',
+                        sfx=False,captions=False,preview=False),None,root/'ramp-work',out_path=root/'ramp.mp4')
+                ramp_metrics=competition.inspect_render(ramp_result)
+                self.assertEqual(len(traces),90)
+                self.assertEqual(ramp_metrics['frames'],90)
+                self.assertTrue(ramp_metrics['silent'])
+                self.assertTrue(ramp_result['intentional_silence'])
+                self.assertEqual(len(positions),1)
+                self.assertEqual(len(positions[0]),round(ramp_duration*e.SR))
+                import wave
+                with wave.open(str(root/'ramp-work'/'audio.wav'),'rb') as wav:
+                    self.assertEqual(wav.getnframes(),3*e.SR)
+                    self.assertFalse(any(wav.readframes(3*e.SR)))
+                start=11;count=54;offset=round(.37*e.SR)
+                indices=np.round((start+np.arange(count))*e.SR/30).astype(int)-offset
+                valid=(indices>=0)&(indices<len(positions[0]))
+                np.testing.assert_allclose(positions[0][indices[valid]]/e.SR,
+                                           np.asarray(traces[start:start+count])[valid],atol=2/e.SR)
+                self.assertEqual(ramp_metrics['source_audio_proof']['windows'],3)
+                ramp_revision,ramp_check=ramp_result['_revise'](1)
+                newly=competition.inspect_render(dict(ramp_result,path=str(ramp_revision),qc=ramp_check,
+                    _source_audio_proof=ramp_check['source_audio_proof']))
+                self.assertEqual(newly['source_audio_proof'],ramp_metrics['source_audio_proof'])
+                self.assertEqual(newly['audio_hash'],ramp_metrics['audio_hash'])
+                # Same bytes at a changed source identity are not implicitly
+                # authorized by a previous receipt; revalidation must fail.
+                times=with_sound.stat()
+                os.utime(with_sound,ns=(times.st_atime_ns,times.st_mtime_ns+2_000_000_000))
+                with self.assertRaisesRegex(ValueError,'Source audio identity'):
+                    after[0]['_revise'](1)
+
+    def test_source_audio_attestation_binds_selected_windows_and_admitted_identity(self):
+        import editor_ai as e
+        from unittest.mock import patch
+        import hashlib
+        sr=e.SR
+        with tempfile.TemporaryDirectory() as td:
+            a=Path(td)/'source';b=Path(td)/'copy'
+            a.write_bytes(b'fixture metadata');b.write_bytes(a.read_bytes())
+            memo=e.AnalysisMemo(max_bytes=0)
+            admitted={0:memo.source(a),1:memo.source(b)}
+            srcs=[str(a),str(b)]
+            infos=[dict(has_audio=True),dict(has_audio=True)]
+            p=dict(src=0,s=2.,span=1.,t0=0.,dur=1.)
+            data=np.zeros((sr,2),np.float32)
+            def decode(*args,decode_status):
+                decode_status['ok']=True
+                return data
+            receipts={}
+            with patch.object(e,'load_audio',side_effect=decode), \
+                 patch.dict(e.AUDIO_EXTRAS,{'sfx':False,'bed':False}):
+                mix=e.build_audio([p],srcs,infos,None,'montage',1.,
+                                  np.random.default_rng(1),source_audio_receipts=receipts)
+            self.assertFalse(np.any(mix))
+            key=e._source_window_key(p)
+            self.assertEqual(receipts[key],(sr,hashlib.sha256(data.tobytes()).hexdigest(),False))
+            proof=e._source_audio_attestation([p],srcs,infos,admitted,receipts)
+            self.assertTrue(proof['verified'])
+            self.assertFalse(proof['has_signal'])
+            for change in (dict(src=1),dict(s=2.1),dict(span=.9),dict(t0=.1),dict(dur=.9)):
+                self.assertIsNone(e._source_audio_attestation([dict(p,**change)],srcs,infos,admitted,receipts))
+            self.assertIsNone(e._source_audio_attestation([p],[str(b),str(a)],infos,admitted,receipts))
+            for bad in ((sr-1,'a'*64,False),(sr,'bad',False),(sr,'a'*64,None)):
+                self.assertIsNone(e._source_audio_attestation([p],srcs,infos,admitted,{key:bad}))
+            self.assertIsNone(e._source_audio_attestation([p],srcs,infos,admitted,{}))
+            # The digest binds a receipt even at the exact same interval.
+            # These alternate digests/signal flags are numeric/mock evidence.
+            other=e._source_audio_attestation([p],srcs,infos,admitted,{key:(sr,'b'*64,True)})
+            self.assertTrue(other['has_signal'])
+            self.assertNotEqual(proof['sha256'],other['sha256'])
+            a.write_bytes(b'changed source identity')
+            self.assertIsNone(e._source_audio_attestation([p],srcs,infos,admitted,receipts))
+
+    def test_selected_source_silence_requires_complete_success_and_exact_window(self):
+        import editor_ai as e
+        from unittest.mock import patch
+        sr=e.SR
+        self.assertTrue(e._silent_source_measurement(True,sr,sr,0.))
+        for ok,n,want,peak in ((False,sr,sr,0.),(True,sr-1,sr,0.),
+                                 (True,sr,0,0.),(True,sr,sr,1e-5),
+                                 (True,sr,sr,.1),(True,sr,sr,float('nan')),
+                                 (True,sr,sr,float('inf'))):
+            self.assertFalse(e._silent_source_measurement(ok,n,want,peak))
+        p=dict(src=0,s=2.,span=1.,t0=0.,dur=1.)
+        infos=[{'has_audio':True},{'has_audio':True},{'has_audio':False}]
+        for ok,length,expected in ((True,sr,True),(False,sr,False),(True,sr-1,False)):
+            with self.subTest(ok=ok,length=length):
+                def decoder(*args,decode_status):
+                    decode_status['ok']=ok
+                    return np.zeros((length,2),np.float32)
+                proof=set()
+                with patch.object(e,'load_audio',side_effect=decoder), \
+                     patch.dict(e.AUDIO_EXTRAS,{'sfx':False,'bed':False}):
+                    mix=e.build_audio([p],['silent']*3,infos,None,'montage',1.,
+                                      np.random.default_rng(1),source_silence=proof)
+                self.assertFalse(np.any(mix))
+                self.assertEqual(e._selected_source_silence([p],infos,proof),expected)
+                # Same output silence cannot certify a changed source, start,
+                # interval, or placement, even after a successful decode.
+                for change in (dict(src=1),dict(s=2.1),dict(span=.9),dict(t0=.1),dict(dur=.9)):
+                    self.assertFalse(e._selected_source_silence([dict(p,**change)],infos,proof))
+                self.assertTrue(e._selected_source_silence([dict(p,src=2)],infos,proof))
+        # A decoder error is evidence of neither silence nor absent audio.
+        for code,stderr,ok in ((0,b'',True),(1,b'',False),(0,b'decode error',False)):
+            status={}
+            with patch.object(e,'sh',return_value=subprocess.CompletedProcess([],code,
+                    stdout=np.zeros((sr,2),np.float32).tobytes(),stderr=stderr)):
+                decoded=e.load_audio('silent',sr,2,decode_status=status)
+            self.assertEqual(status['ok'],ok)
+            self.assertFalse(np.any(decoded))
+
+
+    def test_original_ramp_audio_uses_picture_source_clock(self):
+        # Numeric source-read positions, not a waveform or generated sound.
+        import editor_ai as e
+        from unittest.mock import patch
+        for fps in (30,60):
+            with self.subTest(fps=fps),patch.object(e,'FPS',fps):
+                d=1.8;span=d*e.ramp_avg(.45);n=round(d*fps)
+                p=e.shot(0,3.,d,t0=.37,ramp=True,ramp_peak=.45,span=span)
+                info=dict(has_audio=True,duration=15.,fps=60.)
+                start_frame=round(p['t0']*fps)
+                out=round(d*e.SR);offset=round(p['t0']*e.SR)
+                tau,vel=e.time_map(p,n)
+                obs=np.round((start_frame+np.arange(n))*e.SR/fps).astype(int)-offset
+                valid=(obs>=0)&(obs<out)
+                old=(round(span*e.SR)-1)*obs[valid]/(out-1)/e.SR
+                self.assertGreater(float(np.max(abs(old-tau[valid]))),.45)
+                positions=e._original_ramp_sample_positions(p,info,out,offset,start_frame,n)
+                self.assertEqual(len(positions),out)
+                np.testing.assert_allclose(positions[obs[valid]]/e.SR,tau[valid],atol=2/e.SR)
+                self.assertTrue(np.all(np.diff(positions)>=0))
+                self.assertGreaterEqual(positions.min(),0.)
+                self.assertLessEqual(positions.max(),round(span*e.SR)-1)
+                # Same original-source clock also enforces a short source's
+                # renderer bounds without stretching a different interval.
+                close=dict(info,duration=4.)
+                limited,_,endpoint=e._original_ramp_time_map(p,n,close)
+                limited_positions=e._original_ramp_sample_positions(p,close,out,offset,start_frame,n)
+                self.assertLess(limited[-1],1.)
+                self.assertLessEqual(endpoint,1.)
+                np.testing.assert_allclose(limited_positions[obs[valid]]/e.SR,limited[valid],atol=2/e.SR)
+
+    def test_original_ramp_preserves_dialogue_talk_and_explicit_audio_paths(self):
+        import editor_ai as e
+        from unittest.mock import patch
+        d=1.2;span=d*e.ramp_avg(.45)
+        for label,mode,changes,music in (
+                ('original','montage',{},None),
+                ('talk','talk',{},None),
+                ('dialogue','montage',dict(dialogue=True),None),
+                ('classified speech','montage',{},None),
+                ('mixed speech','montage',{},None),
+                ('card','montage',dict(card=True),None),
+                ('pulse','montage',dict(pulse=True,beats=[.4]),None),
+                ('rewind','montage',dict(hits=[(.4,'rewind',1,None)]),None),
+                ('explicit soundtrack','montage',dict(dialogue=True),
+                 dict(start=0.,audio=np.zeros((round(d*e.SR),2),np.float32)))):
+            p=e.shot(0,1.,d,t0=0.,ramp=True,span=span,**changes)
+            info=dict(has_audio=True,duration=15.,fps=60.)
+            if label=='classified speech':info['audio_kind']=dict(kind='speech')
+            if label=='mixed speech':info['audio_kind']=dict(kind='mixed',parts={'speech':.4})
+            with self.subTest(label=label), \
+                 patch.dict(e.AUDIO_EXTRAS,{'sfx':False,'bed':False}), \
+                 patch.object(e,'load_audio',return_value=np.zeros((round(span*e.SR),2),np.float32)), \
+                 patch.object(e,'_resample_original_ramp',wraps=e._resample_original_ramp) as warp:
+                mix=e.build_audio([p],['silent'],[info],music,mode,d,np.random.default_rng(7))
+            self.assertEqual(mix.shape,(round(d*e.SR),2))
+            self.assertFalse(np.any(mix))
+            self.assertEqual(warp.call_count,int(label=='original'))
+            self.assertEqual('_source_ramp_clock' in p,label=='original')
+
+
+
+    def test_postmix_source_repair_transactionally_remixes_new_source_audio(self):
+        # Both recordings are actual AAC silence. A different picture window
+        # may be repaired only after fresh selected-window input decoding
+        # and a new independently verified audio+video master.
+        from unittest.mock import patch,Mock
+        from studio import competition
+        import editor_ai as e
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            sources=[];plain=[]
+            for name,visual in (('static','color=c=gray:size=128x72:rate=30'),
+                                ('moving','testsrc2=size=128x72:rate=30')):
+                path=root/f'{name}-audio.mp4';silent=root/f'{name}-visual.mp4'
+                subprocess.run([e.FFMPEG,'-v','error','-nostdin','-f','lavfi','-i',visual,
+                    '-f','lavfi','-i','anullsrc=r=48000:cl=stereo','-t','6',
+                    '-c:v','libx264','-threads','1','-c:a','aac',str(path)],check=True)
+                subprocess.run([e.FFMPEG,'-v','error','-nostdin','-i',str(path),'-an','-c:v','copy',
+                               str(silent)],check=True)
+                sources.append(str(path));plain.append(str(silent))
+            actual_style=e.make_style
+            def style(*args,**kw):
+                result=actual_style(*args,**kw)
+                result.update(looks=False,grade=False,sharpen=0.,contrast=1.,sat=1.,
+                              grain=0.,vignette=False,glow=0.,end_card=False,loop=True)
+                return result
+            def planner(*args):
+                return ([e.shot(0,.35,1.47,t0=0.,look='none',no_track=True),
+                         e.shot(1,3.2,1.53,t0=1.47,look='none',no_track=True)],[])
+            def replacement(p,*args,**kw):
+                if p['src']!=0:return False
+                p.update(src=0,s=2.1) if label=='visual QC not improved' else p.update(src=1,s=.2)
+                return True
+            with patch.multiple(e,W=128,H=72,FPS=30,_ENC='libx264',AI_MODE='off',
+                         set_format=Mock(),CACHE=root,DATA=root,OUT_DIR=root,
+                         face_detector=Mock(return_value=None),person_segmenter=Mock(return_value=None),
+                         person_size=Mock(return_value=None),vision_describe=Mock(return_value=None),
+                         aesthetic_scores=Mock(return_value=None),transcribe=Mock(return_value=([],[],None)),
+                         automatic_music=Mock(side_effect=AssertionError('unexpected soundtrack')),
+                         choose_edit_style=Mock(return_value='fixture'),
+                         make_style=Mock(side_effect=style),plan_montage=Mock(side_effect=planner),
+                         review_edit=Mock(return_value={}),enforce_identity=Mock(),WATERMARK=''), \
+                 patch.dict(e.AI,{'ok':False}),patch.dict(e.AUDIO_EXTRAS), \
+                 patch.dict(os.environ,EDITOR_SCENES='off',EDITOR_RIFE='off',EDITOR_REPAIR='1'), \
+                 patch.object(e.director,'trim_static_tail',return_value=None):
+                original_decodes=None
+                real_load=e.load_audio
+                real_decode=e._source_remix_decode
+                real_replace=os.replace
+                for label,paths in (('short decode',sources),('decoded mismatch',sources),
+                                    ('visual QC not improved',sources),('commit failure',sources),
+                                    ('verified remix',sources),('no stream',plain)):
+                    def load(*a,**kw):
+                        result=real_load(*a,**kw)
+                        if (label=='short decode' and kw.get('decode_status') is not None
+                                and a[0]==paths[1] and abs(a[3]-.2)<1e-6):
+                            return result[:round(1.47*e.SR)-1]
+                        return result
+                    def decode_master(path):
+                        facts=real_decode(path)
+                        if label=='decoded mismatch' and Path(path).name=='render.mp4':
+                            facts=dict(facts,samples=facts['samples']-1)
+                        return facts
+                    def promote(src,dst,*a,**kw):
+                        if label=='commit failure' and Path(src).name=='proposed_source_remix.wav':
+                            raise OSError('controlled commit failure')
+                        return real_replace(src,dst,*a,**kw)
+                    with self.subTest(label=label), \
+                         patch.object(e,'load_audio',side_effect=load) as decode, \
+                         patch.object(e,'replace_moment',side_effect=replacement) as replace, \
+                         patch.object(e,'_source_remix_decode',side_effect=decode_master), \
+                         patch.object(e.os,'replace',side_effect=promote):
+                        work=root/f'work-{label}'
+                        result=e.render_candidate(paths,dict(ai=False,original=True,automusic=False,
+                            inspire=False,mode='montage',length=3.,pace='normal',sfx=False,
+                            captions=False,preview=False),None,work,out_path=root/f'out-{label}.mp4')
+                        self.assertTrue(replace.called)
+                        metrics=competition.inspect_render(result)
+                        self.assertTrue(metrics['silent'])
+                        self.assertEqual(metrics['frames'],90)
+                        self.assertTrue(result['intentional_silence'])
+                        self.assertTrue(metrics['source_audio_proof']['verified'])
+                        self.assertFalse((work/'proposed_source_remix.wav').exists())
+                        import wave
+                        with wave.open(str(work/'audio.wav'),'rb') as wav:
+                            self.assertEqual(wav.getnframes(),3*e.SR)
+                            self.assertFalse(any(wav.readframes(3*e.SR)))
+                        reads=[(call.args[0],call.args[3]) for call in decode.call_args_list
+                               if call.kwargs.get('decode_status') is not None]
+                        if label=='verified remix':
+                            self.assertEqual(reads,[(paths[0],.35),(paths[1],3.2),(paths[1],.2),(paths[1],3.2)])
+                            self.assertEqual(result['timeline'][0]['src'],1)
+                            self.assertAlmostEqual(result['timeline'][0]['s'],.2)
+                            self.assertNotIn(0,result['qc']['frozen'])
+                            repair=next(r for r in result['shot_repairs'] if r['accepted'])
+                            evidence=repair['source_remix']
+                            self.assertNotEqual(evidence['before']['sha256'],evidence['after']['sha256'])
+                            self.assertEqual(evidence['after'],metrics['source_audio_proof'])
+                            self.assertEqual(evidence['decoded']['audio_hash'],metrics['audio_hash'])
+                            print("Verified source remix:",evidence['decoded']['frames'],"frames,",
+                                  evidence['decoded']['samples'],"decoded stereo samples; fresh source receipts and no freeze")
+                            revised,checked=result['_revise'](1)
+                            self.assertEqual(checked['source_audio_proof'],metrics['source_audio_proof'])
+                            again=competition.inspect_render(dict(result,path=str(revised),qc=checked,
+                                _source_audio_proof=checked['source_audio_proof']))
+                            self.assertEqual(again['audio_hash'],metrics['audio_hash'])
+                        elif label=='no stream':
+                            self.assertEqual(reads,[])
+                            self.assertEqual(result['timeline'][0]['src'],1)
+                            self.assertAlmostEqual(result['timeline'][0]['s'],.2)
+                            self.assertNotIn(0,result['qc']['frozen'])
+                            self.assertTrue(any(r['accepted'] for r in result['shot_repairs']))
+                        else:
+                            self.assertEqual(reads[:2],[(paths[0],.35),(paths[1],3.2)])
+                            self.assertIn((paths[0],2.1) if label=='visual QC not improved' else (paths[1],.2),reads)
+                            self.assertEqual(result['timeline'][0]['src'],0)
+                            self.assertAlmostEqual(result['timeline'][0]['s'],.35)
+                            self.assertIn(0,result['qc']['frozen'])
+                            self.assertTrue(all(not r['accepted'] for r in result['shot_repairs']))
+                            self.assertTrue(any(('complete verified windows' if label=='short decode' else
+                                'decoded replacement' if label=='decoded mismatch' else
+                                'measured defects not improved' if label=='visual QC not improved' else
+                                'could not commit') in r['reason'] for r in result['shot_repairs']))
+                            decoded_pair=(competition.decode_video(result['path']),competition.decode_audio(result['path']))
+                            if original_decodes is None:original_decodes=decoded_pair
+                            else:self.assertEqual(decoded_pair,original_decodes)
+
+
+    def test_postmix_repair_source_dependency_matches_mixer_policy(self):
+        import editor_ai as e
+        old=e.shot(0,.35,1.5,t0=0.)
+        new=dict(old,src=1,s=.2)
+        none=dict(has_audio=False)
+        crowd=dict(has_audio=True,audio_kind=dict(kind='crowd'))
+        mixed=dict(has_audio=True,audio_kind=dict(kind='mixed',parts={'crowd':.3,'ambience':.3,'speech':.2}))
+        speech=dict(has_audio=True,audio_kind=dict(kind='speech'))
+        # Original sound in either window cannot be changed after mixing,
+        # regardless of classifier or whether the existing mix decodes silent.
+        for infos in ([crowd,none],[none,crowd],[crowd,mixed],[speech,speech]):
+            self.assertFalse(e._prepared_source_audio_preserved([old],[new],infos,None,'montage',False))
+        self.assertTrue(e._prepared_source_audio_preserved([old],[new],[none,none],None,'montage',False))
+        self.assertTrue(e._prepared_source_audio_preserved([old],[dict(old,zoom='push')],[crowd,mixed],None,'montage',True))
+        self.assertFalse(e._prepared_source_audio_preserved([old],[dict(old,t0=.1)],[crowd,none],None,'montage',False))
+        # Independent soundtrack alone follows the edit clock, not a source
+        # image. An opted-in original crowd/ambience bed does depend on it.
+        music=dict(from_source=False)
+        self.assertTrue(e._prepared_source_audio_preserved([old],[new],[crowd,mixed],music,'montage',False))
+        for infos in ([crowd,none],[none,mixed],[mixed,crowd]):
+            self.assertFalse(e._prepared_source_audio_preserved([old],[new],infos,music,'montage',True))
+        self.assertTrue(e._prepared_source_audio_preserved([old],[new],[speech,speech],music,'montage',True))
+        self.assertTrue(e._prepared_source_audio_preserved([old],[new],[crowd,mixed],dict(from_source=True),'montage',True))
+        # Spoken-line captions are tied to the exact source even if the
+        # source declares no audio stream. Talk's outer repair gate stays.
+        self.assertFalse(e._prepared_source_audio_preserved([dict(old,dialogue=True)],
+            [dict(new,dialogue=True)],[none,none],music,'montage',False))
+        self.assertFalse(e._prepared_source_audio_preserved([old],[new],[none,none],None,'talk',False))
+
+
+
+    def test_source_remix_numeric_validation_and_shared_linear_clock(self):
+        import editor_ai as e
+        from unittest.mock import patch
+        proof=dict(verified=True,has_signal=False)
+        old=dict(frames=90,samples=144384,silent=True,over_full_scale=0)
+        self.assertTrue(e._source_remix_output_safe(old,dict(old),proof,dict(proof),90,144000,{}))
+        for change in (dict(frames=89),dict(samples=144383),dict(silent=False),dict(over_full_scale=1)):
+            self.assertFalse(e._source_remix_output_safe(old,dict(old,**change),proof,proof,90,144000,{}))
+        for other in (None,dict(proof,has_signal=True),dict(proof,verified=False)):
+            self.assertFalse(e._source_remix_output_safe(old,old,proof,other,90,144000,{}))
+        self.assertFalse(e._source_remix_output_safe(old,old,proof,proof,90,144000,dict(tp=-.1)))
+        # Numeric signal state only: no non-silent PCM used.
+        signal=dict(verified=True,has_signal=True)
+        measured=dict(old,silent=False)
+        self.assertTrue(e._source_remix_output_safe(measured,measured,signal,signal,90,144000,dict(tp=-2.)))
+        self.assertFalse(e._source_remix_output_safe(measured,old,signal,signal,90,144000,{}))
+        self.assertFalse(e._source_remix_output_safe(measured,measured,signal,signal,90,144000,{}))
+        self.assertFalse(e._source_remix_output_safe(old,old,proof,proof,90,144000,
+                                                      dict(notes=['audio check failed: fixture'])))
+        self.assertFalse(e._source_remix_output_safe(old,old,proof,proof,90,144000,
+                                                      dict(notes=['audio dropout 1.0-1.4s']),prior_qc={}))
+        self.assertTrue(e._source_remix_output_safe(old,old,proof,proof,90,144000,
+            dict(notes=['audio dropout 1.0-1.4s']),prior_qc=dict(notes=['audio dropout 1.0-1.4s'])))
+        with patch.object(e,'FPS',30):
+            plan=[e.shot(0,.1,.37,t0=0.),e.shot(0,2.,1.63,t0=.37)]
+            info=dict(has_audio=True,duration=15.,fps=60.)
+            self.assertTrue(e._source_remix_clock_supported(plan,[info],2.))
+            for change in (dict(dialogue=True),dict(card=True),dict(pulse=True),
+                           dict(hits=[(.4,'rewind',1,None)]),dict(t0=.4),dict(span=.5)):
+                self.assertFalse(e._source_remix_clock_supported([plan[0],dict(plan[1],**change)],[info],2.))
+            self.assertFalse(e._source_remix_clock_supported(plan,[dict(info,audio_kind=dict(kind='speech'))],2.))
+            self.assertFalse(e._source_remix_clock_supported([e.shot(0,.1,1/30,t0=0.)],[info],1/30))
+            self.assertFalse(e._source_remix_clock_supported([e.shot(0,.1,.001,t0=0.)],[info],.001))
+            seen=[]
+            real=e._original_ramp_sample_positions
+            def track(*args):
+                out=real(*args);seen.append(out);return out
+            with patch.object(e,'load_audio',side_effect=lambda *a,**kw:np.zeros(
+                    (round(a[4]*e.SR),2),np.float32)),patch.dict(e.AUDIO_EXTRAS,{'sfx':False,'bed':False}), \
+                 patch.object(e,'_original_ramp_sample_positions',side_effect=track):
+                mix=e.build_audio(plan,['silent'],[info],None,'montage',2.,np.random.default_rng(7),source_exact_clock=True)
+            self.assertEqual(mix.shape,(2*e.SR,2))
+            self.assertFalse(np.any(mix))
+            self.assertEqual(len(seen),2)
+            start,n=plan[1]['_source_linear_clock']
+            frames=np.arange(n)
+            indices=np.round((start+frames)*e.SR/30).astype(int)-round(.37*e.SR)
+            valid=(indices>=0)&(indices<len(seen[1]))
+            tau,_=e.time_map(plan[1],n)
+            np.testing.assert_allclose(seen[1][indices[valid]]/e.SR,tau[valid],atol=2/e.SR)
+
+
+
 class SourceClockTests(unittest.TestCase):
     def test_round_absolute_beat_once(self):
         from studio.timing import align
@@ -431,6 +924,16 @@ class RenderedStoryEvidenceTests(unittest.TestCase):
                 e.render(plan,[str(src)],[info],root,"silent.wav",None,out,
                          dict(style),"crop",None,None)
                 qc=e.qc_render(out,plan,[],3.)
+                # Actual renderer instrumentation, not a separately invented
+                # reference frame. Exact decoder seek may abstain on a codec.
+                from studio import critic
+                sample=plan[1].get("_qc_detail_sample")
+                self.assertTrue(critic.valid_detail_reference(sample,plan[1],45,30),sample)
+                self.assertNotIn("_qc_detail_sample",plan[0])
+                self.assertNotIn("_qc_detail_sample",plan[2])
+                reviewed=next(row for row in qc["soft_review"] if row["shot"]==1)
+                if "frame" in reviewed:
+                    self.assertEqual(reviewed["frame"],sample["frame"])
                 evidence=director.story_alignment(plan,story,rendered=True)
                 m=competition.inspect_render(dict(path=str(out),fps=30,duration=3.,
                      timeline=plan,qc=qc,intentional_silence=True,story_alignment=evidence))
@@ -532,3 +1035,684 @@ class TerminalPictureEvidenceTests(unittest.TestCase):
         self.assertEqual(closing_observation_candidates([an],cands,1.478,blocked=[(0,8.625)]),[])
         self.assertEqual(closing_observation_candidates([dict(an,qadvisories=[])],cands,1.478),[])
         self.assertEqual(closing_observation_candidates([dict(an,broll=True)],cands,1.478),[])
+
+
+class AnchorVisibilityTests(unittest.TestCase):
+    @staticmethod
+    def marker_contrast(frame):
+        import cv2
+        g=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY).astype(float)
+        return float(g[30:57,65:95].mean()-g[30:57,39:59].mean())
+
+    def test_decoded_strobe_cannot_credit_erased_payoff_but_adjacent_visible_sample_can(self):
+        import copy
+        import cv2
+        from unittest import mock
+        import editor_ai as e
+        from studio import director,competition
+        with tempfile.TemporaryDirectory() as temp:
+            wd=Path(temp);path=wd/"source.mp4"
+            vid=cv2.VideoWriter(str(path),cv2.VideoWriter_fourcc(*"mp4v"),30,(160,96))
+            self.assertTrue(vid.isOpened())
+            for j in range(120):
+                frame=np.full((96,160,3),48,np.uint8)
+                cv2.rectangle(frame,((j*3)%120,75),((j*3)%120+25,94),(160,160,160),-1)
+                if 42<=j<=48:cv2.rectangle(frame,(63,29),(96,58),(235,235,235),-1)
+                vid.write(frame)
+            vid.release()
+            info=e.media_info(path);self.assertFalse(info["has_audio"])
+            self.assertGreater(self.marker_contrast(e.grab_frame(path,1.5,w=160)),150.)
+            subprocess.run([e.FFMPEG,"-v","error","-nostdin","-f","lavfi","-i","anullsrc=r=48000:cl=stereo","-t","3",
+                            "-c:a","aac",str(wd/"audio_master.m4a")],check=True)
+            story=dict(status="directed",anchors={phase:dict(source=0,at=i+.5) for i,phase in enumerate(director.STORY_PHASES)})
+            story["anchors"]["payoff"]["temporal"]=dict(source=0,measured_impulse=44/30)
+            original=[e.shot(0,float(i),1.,t0=float(i),no_track=True,zi=0.,zoom="static",base=1.,
+                             story_phase=phase,story_target=story["anchors"][phase])
+                      for i,phase in enumerate(director.STORY_PHASES)]
+            style=dict(contrast=1.,sat=1.,grain=0.,loop=True,looks=False,grade=False,glow=0.,
+                       vignette=False,sharpen=0.)
+            reports={};metrics={}
+            with mock.patch.dict(os.environ,{"EDITOR_RIFE":"off"}),mock.patch.multiple(e,W=160,H=96,FPS=30,_ENC="libx264"), \
+                 mock.patch.object(e,"master_audio",return_value="audio_master.m4a"):
+                for name,hits in (("visible",[]),("erased",[(.35,"strobe",9)]),
+                                  ("effect-away",[(.1,"strobe",3)]),("one-frame",[(.5,"strobe",1)])):
+                    trial=copy.deepcopy(original);trial[1]["hits"]=hits
+                    self.assertTrue(all(r["retained"] for r in director.story_alignment(trial,story)))
+                    out=wd/f"{name}.mp4"
+                    e.render(trial,[str(path)],[info],wd,"silent.wav",None,out,dict(style),"crop",None,None)
+                    self.assertEqual(trial[1]["hits"],hits)
+                    align=director.story_alignment(trial,story,rendered=True)
+                    payoff=align[1]
+                    self.assertTrue(payoff["source_time_retained"])
+                    self.assertTrue(payoff["measured_impulse_source_time_retained"])
+                    self.assertAlmostEqual(payoff["source_reader_sample_s"],1.5,places=5)
+                    self.assertEqual(payoff["source_reader_output_frame"],45)
+                    self.assertTrue(align[0]["retained"] and align[2]["retained"])
+                    cap=cv2.VideoCapture(str(out));contrasts={}
+                    for frame in range(42,49):
+                        cap.set(cv2.CAP_PROP_POS_FRAMES,frame)
+                        ok,image=cap.read();self.assertTrue(ok)
+                        contrasts[frame]=self.marker_contrast(image)
+                    cap.release()
+                    if name=="erased":
+                        self.assertTrue(all(abs(v)<3. for v in contrasts.values()),contrasts)
+                        self.assertFalse(payoff["retained"])
+                        self.assertFalse(payoff["measured_impulse_retained"])
+                        self.assertEqual(payoff["rendered_evidence"],"renderer-erased")
+                        self.assertEqual(payoff["erased_by"],"strobe")
+                        self.assertEqual(payoff["measured_impulse_erased_by"],"strobe")
+                    else:
+                        self.assertTrue(payoff["retained"],payoff)
+                        self.assertTrue(payoff["measured_impulse_retained"])
+                        self.assertGreater(contrasts[payoff["output_frame"]],150.)
+                        if name=="one-frame":
+                            self.assertLess(abs(contrasts[45]),3.)
+                            self.assertIn(payoff["output_frame"],(44,46))
+                        else:self.assertEqual(payoff["output_frame"],45)
+                    qc=e.qc_render(out,trial,[],3.)
+                    m=competition.inspect_render(dict(path=str(out),fps=30,duration=3.,timeline=trial,qc=qc,
+                        intentional_silence=True,story_alignment=align))
+                    self.assertEqual(m["frames"],90)
+                    self.assertTrue(m["silent"])
+                    self.assertEqual(m["story_lost"],int(name=="erased"))
+                    reports[name]=align;metrics[name]=m
+            self.assertEqual(len({m["audio_hash"] for m in metrics.values()}),1)
+            self.assertFalse(director.preserves_story(reports["visible"],reports["erased"]))
+            self.assertTrue(director.preserves_story(reports["visible"],reports["one-frame"]))
+            self.assertTrue(director.preserves_story(reports["visible"],reports["effect-away"]))
+            self.assertLess(competition.rank(metrics["visible"]),competition.rank(metrics["erased"]))
+
+    def test_decoded_whip_excludes_anchor_and_prioritized_clean_join_recovers_it(self):
+        import copy,hashlib,sqlite3,json
+        from contextlib import closing
+        from unittest import mock
+        import cv2
+        import editor_ai as e
+        from studio import director,competition,critic
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);w,h,fps,sfps=180,320,30,60
+            # Distinct authored moving regions, never an actual identity or
+            # external recording. Their source windows are unchanged by repair.
+            srcs=[]
+            for i in range(3):
+                path=root/f"source-{i}.mp4";images=[]
+                for j in range(90):
+                    fr=np.full((360,960,3),42,np.uint8)
+                    x=530+int(4*np.sin(j*.15+i));y=75+(j*4)%190
+                    if i==0:cv2.circle(fr,(x-25,y),28,(215,245,215),-1)
+                    elif i==1:cv2.rectangle(fr,(x-24,y-28),(x+24,y+28),(215,245,215),-1)
+                    else:cv2.rectangle(fr,(x-70,y-12),(x+8,y+12),(215,245,215),-1)
+                    images.append(fr)
+                subprocess.run([e.FFMPEG,"-v","error","-nostdin","-f","rawvideo","-pix_fmt","bgr24","-s","960x360",
+                    "-r",str(sfps),"-i","pipe:0","-an","-threads","1","-c:v","libx264","-crf","12",
+                    "-pix_fmt","yuv420p",str(path)],input=np.stack(images).tobytes(),check=True,timeout=60)
+                srcs.append(str(path))
+            infos=[e.media_info(p) for p in srcs]
+            self.assertTrue(all(not info["has_audio"] for info in infos))
+            # The normal candidate/repair path carries identical verified
+            # intentional silence; no music or non-silent audio is generated.
+            subprocess.run([e.FFMPEG,"-v","error","-nostdin","-f","lavfi","-i","anullsrc=r=48000:cl=stereo",
+                    "-t","3","-c:a","aac",str(root/"silence.m4a")],check=True)
+            style=dict(contrast=1.,sat=1.,looks=False,grade=False,sharpen=0.,vignette=False,grain=0.,loop=True,glow=0.)
+            anchors=dict(hook=dict(source=0,at=.5),payoff=dict(source=1,at=.2,temporal=dict(source=1,measured_impulse=.2)),resolution=dict(source=2,at=.5))
+            story=dict(status="directed",anchors=anchors)
+            originals=[e.shot(i,.2,1.,t0=i,cx=.5,cy=.5,zoom="static",base=1.,zi=0.,no_track=True,
+                          story_phase=phase,story_target=anchors[phase]) for i,phase in enumerate(director.STORY_PHASES)]
+            samples={}
+            with mock.patch.multiple(e,W=w,H=h,FPS=fps),mock.patch.object(e,"master_audio",return_value="silence.m4a"), \
+                    mock.patch.object(e,"pick_encoder",return_value="libx264"),mock.patch.dict(os.environ,EDITOR_RIFE="off"):
+                for name,kind,old,away in (("clean",None,False,False),("legacy-whip","whip",True,False),
+                            ("whip","whip",False,False),("zoom","zoom",False,False),("effect-away","whip",False,True)):
+                    plan=copy.deepcopy(originals);context=copy.deepcopy(story)
+                    if away:
+                        context["anchors"]["payoff"].update(at=.6,temporal=dict(source=1,measured_impulse=.6))
+                        plan[1]["story_target"]=context["anchors"]["payoff"]
+                    if kind:
+                        plan[0]["tout"]=plan[1]["tin"]=kind
+                        plan[0]["tdir_out"]=plan[1]["tdir_in"]=1
+                    path=root/(name+".mp4")
+                    helper=e._anchor_transition_geometry
+                    with mock.patch.object(e,"_anchor_transition_geometry",side_effect=(lambda *a:None) if old else helper):
+                        e.render(plan,srcs,infos,root,"silent.wav",None,path,dict(style),"crop",None,None)
+                    alignment=director.story_alignment(plan,context,rendered=True)
+                    qc=e.qc_render(path,plan,[],3.,srcs=srcs,ans=[dict(cut_times=[])]*3,black_policy=(0.,0.,0.))
+                    timeline=[{k:p.get(k) for k in ("t0","dur","src","s","span","speed","cx","cy","zoom","base",
+                                    "ramp","tin","tout","tr_in","story_phase")} for p in plan]
+                    candidate=dict(path=path,fps=fps,duration=3.,timeline=timeline,qc=qc,intentional_silence=True,
+                        story_alignment=alignment,story=context,mode="montage",music=False,excerpt={},pace=1.,
+                        transitions={kind:1} if kind else {},ai=None)
+                    metrics=competition.inspect_render(candidate)
+                    data=subprocess.check_output([e.FFMPEG,"-v","error","-i",str(path),"-an","-f","rawvideo","-pix_fmt","bgr24","pipe:1"],timeout=60)
+                    frames=np.frombuffer(data,np.uint8).reshape(-1,h,w,3)
+                    self.assertEqual(len(frames),90)
+                    frame=frames[alignment[1]["source_reader_output_frame"]]
+                    contrast=int(cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY).max())-int(cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY).min())
+                    area=int(((frame[...,1]>180)&(frame[...,0]>150)&(frame[...,2]>150)).sum())
+                    samples[name]=(candidate,metrics,frames,contrast,area)
+            clean,cm,cf,contrast0,area0=samples["clean"]
+            old,om,of,contrast1,area1=samples["legacy-whip"]
+            erased,em,ef,contrast2,area2=samples["whip"]
+            self.assertGreater(contrast0,150);self.assertGreater(area0,1500)
+            self.assertLess(contrast1,3);self.assertEqual(area1,0)
+            self.assertEqual(contrast2,contrast1);self.assertEqual(area2,0)
+            np.testing.assert_array_equal(of,ef)  # detector does not change rendering
+            self.assertTrue(old["story_alignment"][1]["retained"])
+            lost=erased["story_alignment"][1]
+            self.assertTrue(lost["source_time_retained"] and lost["measured_impulse_source_time_retained"])
+            self.assertFalse(lost["retained"] or lost["measured_impulse_retained"])
+            evidence=lost["erasure_geometry"]
+            self.assertEqual(lost["erased_by"],"transition-crop")
+            self.assertEqual(lost["measured_impulse_erased_by"],"transition-crop")
+            self.assertEqual(evidence["join_index"],1)
+            self.assertGreaterEqual(evidence["clean_min"],.96)
+            self.assertEqual(evidence["effect_max"],0.)
+            self.assertGreater(evidence["samples"],1)
+            for label in ("clean","zoom","effect-away"):
+                candidate,metrics,_,contrast,area=samples[label]
+                self.assertTrue(candidate["story_alignment"][1]["retained"],candidate["story_alignment"])
+                self.assertTrue(candidate["story_alignment"][1]["measured_impulse_retained"])
+                self.assertGreater(area,1000);self.assertIsNone(competition.anchor_transition_repair(candidate,metrics))
+            proposal=competition.anchor_transition_repair(erased,em)
+            self.assertEqual(proposal["index"],1)
+            self.assertEqual({t["point"] for t in proposal["anchor_repair"]},{"anchor","impulse"})
+            self.assertIsNone(competition.anchor_transition_repair(erased,em,{1}))
+            self.assertFalse(competition.anchor_repair_recovered(proposal,erased["story_alignment"]))
+            self.assertTrue(competition.anchor_repair_recovered(proposal,clean["story_alignment"]))
+            # Contradictory or incomplete geometry cannot authorize removing
+            # an intentional decorated join, nor can a legacy retained flag
+            # count as actual recovered source evidence.
+            bad=copy.deepcopy(erased["story_alignment"])
+            for k in ("erasure_geometry","measured_impulse_erasure_geometry"):
+                bad[1][k]["effect_max"]=.3
+            self.assertIsNone(competition.anchor_transition_repair(dict(erased,story_alignment=bad),em))
+            self.assertFalse(competition.anchor_repair_recovered(proposal,[dict(phase="payoff",retained=True,
+                                measured_impulse_retained=True)]))
+            self.assertEqual((om["story_lost"],em["story_lost"],cm["story_lost"]),(0,1,0))
+            self.assertTrue(critic.accept(em,cm,1),(em,cm))
+            self.assertEqual(em["audio_hash"],cm["audio_hash"])
+            # The real competition loop freshly decodes both real masters;
+            # only the candidate provider is controlled (no model votes).
+            calls=[]
+            def revise(index,prior=()):
+                calls.append((index,prior))
+                checked=dict(clean["qc"],story_alignment=clean["story_alignment"])
+                return clean["path"],checked
+            def provider(srcs,settings,progress,work,**kw):
+                work.mkdir(parents=True,exist_ok=True)
+                import shutil
+                shutil.copyfile(erased["path"],kw["out_path"])
+                return dict(erased,path=kw["out_path"],_revise=revise,transitions={"whip":1})
+            with mock.patch.dict(os.environ,EDITOR_CANDIDATES="1",EDITOR_REPAIR="1",EDITOR_AI="off"), \
+                    mock.patch.object(competition,"refresh"):
+                chosen=competition.compete(provider,None,root,root,[],dict(ai=False,pace="normal",preview=False,
+                    original=True,automusic=False),None,root)
+            self.assertEqual(calls,[(1,())])
+            self.assertTrue(chosen["competition"]["revision"]["accepted"],chosen["competition"])
+            self.assertEqual(chosen["competition"]["metrics"]["story_lost"],0)
+            self.assertEqual(hashlib.sha256(Path(chosen["path"]).read_bytes()).hexdigest(),
+                             hashlib.sha256(Path(clean["path"]).read_bytes()).hexdigest())
+            with closing(sqlite3.connect(root/"trials.sqlite3")) as db:
+                report=json.loads(db.execute("SELECT report FROM trials WHERE chosen=1").fetchone()[0])
+            self.assertEqual(report["repair"]["proposal"]["anchor_repair"],proposal["anchor_repair"])
+            print("Measured anchor region:",evidence,"decoded area",area1,"->",area0,"contrast",contrast1,"->",contrast0)
+
+    def test_legacy_reader_evidence_without_display_audit_is_not_proof(self):
+        from studio import director
+        anchor=dict(source=0,at=.5)
+        story=dict(status="directed",anchors=dict(hook=anchor))
+        p=dict(src=0,s=0.,span=1.,story_phase="hook",story_target=anchor)
+        director.observe_rendered_anchor(p,.5,15,30,30)
+        p["_story_sample"].pop("displayed_points")
+        r=director.story_alignment([p],story,rendered=True)[0]
+        self.assertTrue(r["source_time_retained"])
+        self.assertFalse(r["retained"])
+        self.assertEqual(r["rendered_evidence"],"display evidence unavailable")
+
+
+class MixWindowGainTests(unittest.TestCase):
+    """Silent sample controls and numeric peak features; no sound generated."""
+
+    class SilentRecording:
+        def __init__(self, samples):
+            self.samples = samples
+            self.reads = []
+
+        def __getitem__(self, interval):
+            self.reads.append((interval.start, interval.stop))
+            n = max(0, min(self.samples, interval.stop)-interval.start)
+            return np.zeros((n, 2), dtype=np.float32)
+
+    def mix(self, recording, start, duration, mode='montage'):
+        from unittest.mock import patch
+        import editor_ai as editor
+        plan = [dict(src=0, t0=0., s=0., dur=duration, span=duration, sfx='hit')]
+        with patch.dict(editor.AUDIO_EXTRAS, {'sfx':False, 'bed':False}), \
+             patch.object(editor, 'load_audio', side_effect=AssertionError('unexpected source sound')), \
+             patch.object(editor, 'synth_hit', side_effect=AssertionError('unexpected generated effect')):
+            return editor.build_audio(plan, ['silent.mp4'], [dict(has_audio=False)],
+                dict(start=start, audio=recording), mode, duration, np.random.default_rng(7), outro=False)
+
+    def test_mix_reads_exact_same_source_interval_as_provenance(self):
+        import editor_ai as editor
+        from studio import score
+        # A fractional-frame edit duration must use the same rounded sample
+        # count for mixing, fade endpoint, returned file, and provenance.
+        start = 2.123
+        duration = 1. + .75/editor.SR
+        first, count = round(start*editor.SR), round(duration*editor.SR)
+        for mode in ('montage', 'talk'):
+            with self.subTest(mode=mode):
+                recording = self.SilentRecording(first+count+editor.SR)
+                mix = self.mix(recording, start, duration, mode)
+                audio, provenance = score.excerpt(dict(start=start, audio=recording), duration, {})
+                self.assertEqual(recording.reads, [(first, first+count), (first, first+count)])
+                self.assertEqual((provenance['start_sample'], provenance['samples']), (first, count))
+                self.assertEqual(mix.shape, audio.shape)
+                self.assertFalse(np.any(mix))
+
+    def test_discarded_tail_cannot_attenuate_the_selected_excerpt_peak(self):
+        from unittest.mock import patch
+        import editor_ai as editor
+        start, duration = .75, 2.
+        first, count = round(start*editor.SR), round(duration*editor.SR)
+        recording = self.SilentRecording(first+count+editor.SR)
+        # Hypothetical peak *measurements*, not PCM: the selected interval
+        # peaks at .10 and an unrelated discarded 200 ms tail peaks at .80.
+        # The real mix stays all-zero; substitute only its first measurement.
+        old_abs = np.abs
+        observed = []
+        def abs_features(values):
+            if not observed:
+                peak = .80 if recording.reads[-1][1] > first+count else .10
+                observed.append(peak)
+                return np.array([peak])
+            return old_abs(values)
+        with patch.object(editor.np, 'abs', side_effect=abs_features):
+            mix = self.mix(recording, start, duration)
+        self.assertFalse(np.any(mix))
+        self.assertEqual(observed, [.10])
+        self.assertAlmostEqual(.9/(observed[0]+1e-9), 9., places=6)
+
+    def test_short_selected_recording_still_pads_with_silence_only(self):
+        import editor_ai as editor
+        start, duration = 1., 2.
+        first, count = round(start*editor.SR), round(duration*editor.SR)
+        recording = self.SilentRecording(first+count-333)
+        mix = self.mix(recording, start, duration)
+        self.assertEqual(recording.reads, [(first, first+count)])
+        self.assertEqual(mix.shape, (count, 2))
+        self.assertFalse(np.any(mix))
+
+
+class DialogueCaptionClockTests(unittest.TestCase):
+    """Authored placeholder words and numeric timelines; no audio or ASR."""
+
+    def scenario(self):
+        plan = [dict(src=0, s=0., span=.4, dur=.4, t0=0.),
+                dict(src=1, s=10., span=1., dur=1.5, t0=.4, dialogue=True),
+                dict(src=2, s=0., span=.6, dur=.6, t0=1.9)]
+        ans = [dict(words=[dict(s=.1, e=.2, w='unused')]),
+               dict(words=[dict(s=9.985, e=9.995, w='trimmed'),
+                           dict(s=9.985, e=10.25, w='alpha'),
+                           dict(s=10.30, e=10.65, w='bravo'),
+                           dict(s=10.959, e=11.05, w='gamma')]),
+               dict(words=[dict(s=.05, e=.3, w='unused')])]
+        return plan, ans
+
+    def seconds(self, value):
+        h, m, s = value.split(':')
+        return 3600*int(h)+60*int(m)+float(s)
+
+    def dialogue_events(self, editor, plan, ans, style, mode='montage'):
+        import re
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)/'captions.ass'
+            editor.build_ass(path, plan, ans, '', True, sum(p['dur'] for p in plan), mode=mode, cap_style=style)
+            events = []
+            for line in path.read_text(encoding='utf-8').splitlines():
+                if line.startswith('Dialogue:'):
+                    fields = line.split(',', 9)
+                    text = re.sub(r'\{[^}]*\}', '', fields[9]).replace('\\N', ' ')
+                    events.append((self.seconds(fields[1]), self.seconds(fields[2]), text))
+            return events
+
+    def test_retimed_words_cannot_leak_before_or_after_their_audible_shot(self):
+        import editor_ai as editor
+        plan, ans = self.scenario()
+        original = [dict(w) for w in ans[1]['words']]
+        mapped = editor._mapped_words(plan, ans, only_dialogue=True)
+        self.assertEqual([x[2] for x in mapped], ['ALPHA', 'BRAVO', 'GAMMA'])
+        self.assertEqual(mapped[0][0], .4)
+        self.assertAlmostEqual(mapped[1][0], .4+(.30*1.5))
+        self.assertAlmostEqual(mapped[1][1], .4+(.65*1.5))
+        self.assertAlmostEqual(mapped[-1][1], 1.9)
+        self.assertTrue(all(.4 <= a < b <= 1.9 for a,b,_,_ in mapped))
+        self.assertEqual(ans[1]['words'], original)
+        # Fast linear retiming must likewise stay within the same shot;
+        # neither the 20 ms trim tolerance nor the 80 ms display floor may
+        # leak into the preceding or following source interval.
+        plan[1].update(dur=.5)
+        fast = editor._mapped_words(plan, ans, only_dialogue=True)
+        self.assertEqual([x[2] for x in fast], ['ALPHA', 'BRAVO', 'GAMMA'])
+        self.assertTrue(all(.4 <= a < b <= .9 for a,b,_,_ in fast))
+        self.assertAlmostEqual(fast[1][0], .4+.30*.5)
+
+    def test_both_caption_styles_keep_the_text_inside_dialogue_not_montage(self):
+        import editor_ai as editor
+        plan, ans = self.scenario()
+        for style in ('cinematic', 'classic'):
+            with self.subTest(style=style):
+                events = self.dialogue_events(editor, plan, ans, style)
+                self.assertTrue(events)
+                self.assertTrue(all(.4 <= a < b <= 1.9 for a,b,_ in events), events)
+                content = ' '.join(x[2] for x in events)
+                for word in ('ALPHA', 'BRAVO', 'GAMMA'):
+                    self.assertIn(word, content)
+                self.assertNotIn('TRIMMED', content)
+                self.assertNotIn('UNUSED', content)
+
+    def test_classic_groups_cannot_preannounce_other_shots_words(self):
+        import editor_ai as editor
+        plan = [dict(src=0, s=4., span=1., dur=1., t0=0., dialogue=True),
+                dict(src=1, s=8., span=.6, dur=.6, t0=1., dialogue=True)]
+        ans = [dict(words=[dict(s=4.7,e=4.95,w='first')]),
+               dict(words=[dict(s=8.02,e=8.24,w='second')])]
+        events = self.dialogue_events(editor, plan, ans, 'classic', mode='talk')
+        self.assertEqual(len(events), 2)
+        self.assertIn('FIRST', events[0][2])
+        self.assertNotIn('SECOND', events[0][2])
+        self.assertLessEqual(events[0][1], 1.)
+        self.assertIn('SECOND', events[1][2])
+        self.assertNotIn('FIRST', events[1][2])
+        self.assertGreaterEqual(events[1][0], 1.)
+        self.assertLessEqual(events[1][1], 1.6)
+
+    def test_fractional_ass_bounds_and_short_tail_word_remain_scheduled(self):
+        import editor_ai as editor
+        first, dur = .4049, .501
+        plan = [dict(src=0, s=0., span=first, dur=first, t0=0.),
+                dict(src=1, s=2., span=dur, dur=dur, t0=first, dialogue=True),
+                dict(src=2, s=0., span=.3, dur=.3, t0=first+dur)]
+        for words in ([dict(s=1.99,e=2.2,w='alpha'), dict(s=2.43,e=2.6,w='gamma')],
+                      [dict(s=2.43,e=2.6,w='gamma')]):
+            ans = [dict(words=[]), dict(words=words), dict(words=[])]
+            for style in ('cinematic', 'classic'):
+                with self.subTest(style=style, word_count=len(words)):
+                    events = self.dialogue_events(editor, plan, ans, style)
+                    self.assertTrue(events)
+                    self.assertTrue(all(.41 <= a < b <= .90 for a,b,_ in events), events)
+                    self.assertIn('GAMMA', ' '.join(text for _,_,text in events))
+                    if len(words)==2:
+                        self.assertEqual(events[0][0], .41)
+
+
+class SoundEffectOptOutTests(unittest.TestCase):
+    """Numeric options and silent effect mocks, never actual generated sound."""
+
+    def mix(self, phrase, with_music):
+        from contextlib import ExitStack
+        from unittest.mock import patch
+        import editor_ai as editor
+        opts = editor.parse_opts(phrase)
+        duration = 2.
+        plan = [dict(src=0,t0=0.,s=0.,dur=1.5,span=1.5,sfx='hit'),
+                dict(src=0,t0=1.5,s=1.5,dur=.5,span=.5,sfx='whoosh',is_drop=True)]
+        music = (dict(start=0., audio=np.zeros((round(duration*editor.SR),2),np.float32))
+                 if with_music else None)
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(editor.AUDIO_EXTRAS,{'sfx':bool(opts.get('sfx')),'bed':False}))
+            effects = [stack.enter_context(patch.object(editor,name,return_value=np.zeros((480,2),np.float32)))
+                       for name in ('synth_hit','synth_whoosh','synth_riser','synth_sub')]
+            mix = editor.build_audio(plan,['silent.mp4'],[dict(has_audio=False)],music,'montage',duration,
+                                     np.random.default_rng(42),outro=False,drop_fx=True)
+        self.assertEqual(mix.shape,(round(duration*editor.SR),2))
+        self.assertFalse(np.any(mix))
+        return opts, [x.call_count for x in effects]
+
+    def test_explicit_no_sfx_never_enables_any_effect_even_on_drop(self):
+        for phrase in ('no sfx','without sfx','no whoosh','without whooshes','no sound effects',
+                       'without sound effects','no effects-sound','sfx off','sfx=false','nosfx'):
+            with self.subTest(phrase=phrase):
+                for with_music in (False,True):
+                    opts, calls = self.mix('original 8s '+phrase, with_music)
+                    self.assertIs(opts.get('sfx'),False)
+                    self.assertTrue(opts.get('original'))
+                    self.assertEqual(calls,[0,0,0,0])
+                    self.assertNotIn('topic',opts)
+
+    def test_explicit_negative_can_never_be_reenabled_by_positive_effect_token(self):
+        for phrase in ('no sfx sfx','sfx no sfx','whoosh without sound effects','sfx off whoosh'):
+            with self.subTest(phrase=phrase):
+                opts, calls = self.mix('8s '+phrase, True)
+                self.assertIs(opts.get('sfx'),False)
+                self.assertEqual(calls,[0,0,0,0])
+
+    def test_positive_opt_in_and_artist_or_hook_text_not_reinterpreted(self):
+        import editor_ai as editor
+        for phrase in ('sfx','whoosh','effects-sound'):
+            opts,calls = self.mix('8s '+phrase,True)
+            self.assertIs(opts.get('sfx'),True)
+            self.assertEqual(calls,[1,1,1,1])
+        opts = editor.parse_opts('8s song: Artist - No SFX')
+        self.assertEqual(opts['song'],'Artist - No SFX')
+        self.assertNotIn('sfx',opts)
+        opts = editor.parse_opts('8s "no sfx"')
+        self.assertEqual(opts['hook'],'no sfx')
+        self.assertNotIn('sfx',opts)
+        name,rest = editor.person_from_text('Driver edit without whoosh 8s')
+        self.assertEqual(name,'Driver')
+        self.assertIs(editor.parse_opts(rest)['sfx'],False)
+
+
+class DialogueEffectPriorityTests(unittest.TestCase):
+    """Numeric detector envelopes and all-zero mocked media, no generated sound."""
+
+    def test_numeric_voice_envelope_preserves_attack_release_and_silent_gaps(self):
+        import editor_ai as e
+        hop = e.SR // 100
+        rms = np.r_[np.zeros(50), np.full(100, 0.08), np.zeros(200)]
+        duck = e._speech_duck_from_rms(rms, len(rms) * hop, hop)
+        self.assertEqual(duck[0], 0.)
+        self.assertEqual(duck[int(.4 * e.SR)], 0.)
+        self.assertGreater(float(duck[e.SR]), .999)
+        self.assertGreater(float(duck[int(1.55 * e.SR)]), .8)
+        self.assertLess(float(duck[-1]), .01)
+        self.assertTrue(np.all((duck >= 0.) & (duck <= 1.)))
+        self.assertLess(float(np.max(abs(np.diff(duck)))), .001)
+        self.assertFalse(np.any(e._speech_duck_curve(np.zeros((e.SR, 2), np.float32))))
+
+    def test_all_four_opted_in_effects_use_the_foreground_gain(self):
+        import editor_ai as e
+        from unittest.mock import patch
+        sr = e.SR
+        total = 4.
+        N = int(total * sr) + sr // 5
+        plan = [dict(src=0, t0=0., s=0., dur=1., span=1., dialogue=True),
+                dict(src=0, t0=1., s=1., dur=2., span=2., dialogue=True, sfx='whoosh'),
+                dict(src=0, t0=3., s=3., dur=1., span=1., dialogue=True, sfx='hit', is_drop=True)]
+        # Feed measured RMS evidence only, not a synthesized speech signal.
+        rms = np.r_[np.zeros(20), np.full(340, .08), np.zeros(60)]
+        duck = e._speech_duck_from_rms(rms, N, sr // 100)
+        expected = (1 - (.62 / .85) * duck).astype(np.float32)
+        zero = lambda dur: np.zeros((int(dur * sr), 2), np.float32)
+        with patch.dict(e.AUDIO_EXTRAS, {'sfx': True, 'bed': False}), \
+             patch.object(e, 'load_audio', return_value=zero(3)), \
+             patch.object(e, '_speech_duck_curve', return_value=duck), \
+             patch.object(e, 'synth_whoosh', return_value=zero(.4)), \
+             patch.object(e, 'synth_hit', return_value=zero(.5)), \
+             patch.object(e, 'synth_riser', return_value=zero(2.2)), \
+             patch.object(e, 'synth_sub', return_value=zero(1.3)), \
+             patch.object(e, '_add_sound_effect', wraps=e._add_sound_effect) as add:
+            out = e.build_audio(plan, ['silent'], [{'has_audio': True}],
+                                {'start': 0., 'audio': zero(total + .2)}, 'montage', total,
+                                np.random.default_rng(1), breaks=[(2.8, 3.)], outro=False, drop_fx='hard')
+        self.assertEqual(len(add.call_args_list), 4)
+        offsets = []
+        for call in add.call_args_list:
+            offsets.append(call.args[2])
+            env = call.kwargs.get('speech_gain', call.args[4] if len(call.args) > 4 else None)
+            np.testing.assert_array_equal(env, expected)
+            self.assertLess(float(env[int(2 * sr)]), .28)
+        self.assertEqual(offsets, [int((2.8-2.2)*sr), int(3*sr),
+                                   int((1-.7*.4)*sr), int(3*sr)])
+        self.assertEqual(out.shape, (4 * sr, 2))
+        self.assertFalse(np.any(out))
+        self.assertAlmostEqual(float(expected[2*sr]), .23/.85, places=5)
+
+    def test_effect_gain_uses_edit_clock_after_preroll_and_tail_clipping(self):
+        import editor_ai as e
+        gains = []
+        class GainSpy(np.ndarray):
+            def __mul__(self, value):
+                gains.append(np.asarray(value).copy())
+                return super().__mul__(value)
+        zero = np.zeros((6, 2), np.float32).view(GainSpy)
+        mix = np.zeros((8, 2), np.float32)
+        priority = np.linspace(.27, 1., len(mix), dtype=np.float32)
+        e._add_sound_effect(mix, zero, -2, .5, priority)
+        e._add_sound_effect(mix, zero, 6, .5, priority)
+        e._add_sound_effect(mix, zero, 9, .5, priority)
+        self.assertEqual(len(gains), 2)
+        np.testing.assert_array_equal(gains[0], .5 * priority[0:4, None])
+        np.testing.assert_array_equal(gains[1], .5 * priority[6:8, None])
+        self.assertFalse(np.any(mix))
+
+    def test_original_only_dialogue_windows_are_not_all_source_sound(self):
+        import editor_ai as e
+        from unittest.mock import patch
+        sr = e.SR
+        plan = [dict(src=0, t0=0., s=0., dur=1., span=1., sfx='whoosh'),
+                dict(src=1, t0=1., s=1., dur=1., span=1., dialogue=True, sfx='hit'),
+                dict(src=2, t0=2., s=0., dur=1., span=1., dialogue=True)]
+        infos = [{'has_audio': True}, {'has_audio': True}, {'has_audio': False}]
+        load = np.zeros((sr + 1000, 2), np.float32)
+        with patch.dict(e.AUDIO_EXTRAS, {'sfx': True, 'bed': False}), \
+             patch.object(e, 'load_audio', return_value=load), \
+             patch.object(e, '_speech_duck_curve', wraps=e._speech_duck_curve) as curve, \
+             patch.object(e, 'synth_hit', return_value=np.zeros((100, 2), np.float32)), \
+             patch.object(e, 'synth_whoosh', return_value=np.zeros((100, 2), np.float32)), \
+             patch.object(e, '_add_sound_effect', wraps=e._add_sound_effect) as add:
+            for mode in ('montage', 'talk'):
+                out = e.build_audio(plan, ['silent']*3, infos, None, mode, 3., np.random.default_rng(2))
+                self.assertFalse(np.any(out))
+                self.assertEqual(curve.call_args.args[1], [(sr, 2*sr)] if mode=='montage' else None)
+                self.assertEqual(add.call_args.args[3], 1.)
+                np.testing.assert_array_equal(add.call_args.args[4], np.ones(3*sr+sr//5))
+        with patch.dict(e.AUDIO_EXTRAS, {'sfx': False, 'bed': False}), \
+             patch.object(e, 'load_audio', return_value=load), \
+             patch.object(e, '_speech_duck_curve', side_effect=AssertionError('unneeded sidechain')), \
+             patch.object(e, 'synth_hit', side_effect=AssertionError('unrequested effect')), \
+             patch.object(e, 'synth_whoosh', side_effect=AssertionError('unrequested effect')):
+            out=e.build_audio(plan, ['silent']*3, infos, None, 'montage', 3., np.random.default_rng(2))
+            self.assertFalse(np.any(out))
+
+    def test_talk_without_music_retains_requested_gain_in_gaps_and_ducks_speech(self):
+        import editor_ai as e
+        from unittest.mock import patch
+        sr=e.SR
+        N=2*sr+sr//5
+        plan=[dict(src=0,t0=0.,s=0.,dur=1.,span=1.,sfx='hit'),
+              dict(src=0,t0=1.,s=1.,dur=1.,span=1.,sfx='hit')]
+        duck=e._speech_duck_from_rms(np.r_[np.zeros(50),np.full(150,.08),np.zeros(20)],N,sr//100)
+        with patch.dict(e.AUDIO_EXTRAS, {'sfx': True, 'bed': False}), \
+             patch.object(e, 'load_audio', return_value=np.zeros((sr+1000,2),np.float32)), \
+             patch.object(e, '_speech_duck_curve', return_value=duck), \
+             patch.object(e, 'synth_hit', return_value=np.zeros((sr//2,2),np.float32)), \
+             patch.object(e, '_add_sound_effect', wraps=e._add_sound_effect) as add:
+            out=e.build_audio(plan,['silent'],[{'has_audio':True}],None,'talk',2.,np.random.default_rng(2))
+        self.assertEqual(add.call_count,2)
+        self.assertEqual(add.call_args_list[0].args[3],1.)
+        g=add.call_args_list[0].args[4]
+        self.assertEqual(g[0],1.)
+        self.assertAlmostEqual(float(g[sr]),.08/.30,places=4)
+        self.assertFalse(np.any(out))
+
+
+class GlobalBreakFrameClock(unittest.TestCase):
+    """Decode the actual CFR pictures; soundtrack input is entirely silent."""
+
+    def test_fractional_boundaries_ramp_and_card_use_emitted_break_clock(self):
+        from unittest import mock
+        import editor_ai as e
+        from studio import competition,timing
+        import copy
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);src=root/'visual.mp4'
+            grid=np.tile(np.array([100,180],np.uint8),(64,32))
+            frames=np.repeat(grid[None,:,:,None],90,axis=0).repeat(3,3)
+            subprocess.run(['ffmpeg','-v','error','-f','rawvideo','-pix_fmt','bgr24','-s','64x64',
+                            '-r','30','-i','-','-an','-c:v','libx264','-pix_fmt','yuv420p',str(src)],
+                           input=frames.tobytes(),check=True)
+            subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','anullsrc=r=48000:cl=stereo',
+                            '-t','2.175','-c:a','aac',str(root/'audio_master.m4a')],check=True)
+            infos=[e.media_info(src)]
+            base=[e.shot(0,0,.518,t0=0.,no_track=True,zi=0.),
+                  e.shot(0,.8,.957,t0=.518,no_track=True,zi=0.),
+                  e.shot(0,2.,.7,t0=1.475,no_track=True,zi=0.)]
+            self.assertEqual(timing.frame_counts([p['dur'] for p in base],30),[16,28,21])
+            style=dict(contrast=1.,sat=1.,grain=0.,loop=True,looks=False,grade=False,glow=0.,
+                       vignette=False,sharpen=0.)
+            breaks=[(1.025,1.475)]
+            hashes=[]
+            for kind in ('linear','ramp','card'):
+                with self.subTest(kind=kind):
+                    plan=copy.deepcopy(base)
+                    if kind=='ramp':
+                        plan[1].update(ramp=True,span=plan[1]['dur']*e.ramp_avg())
+                    elif kind=='card':
+                        plan[1].update(card=True)
+                    out=root/f'{kind}.mp4'
+                    with mock.patch.multiple(e,W=64,H=64,FPS=30,_ENC='libx264'), \
+                         mock.patch.dict(os.environ,EDITOR_RIFE='off'), \
+                         mock.patch.object(e,'master_audio',return_value='audio_master.m4a'):
+                        e.render(plan,[str(src)],infos,root,'silent.wav',None,out,dict(style),'crop',None,None,breaks)
+                    decoded=np.frombuffer(competition.decode_video(str(out)),np.uint8).reshape(-1,54,96)
+                    self.assertEqual(len(decoded),65)
+                    expected=[k for k in range(len(decoded)) if 1.025<=k/30<1.475]
+                    self.assertEqual(expected,list(range(31,45)))
+                    self.assertEqual(np.flatnonzero(decoded.mean((1,2))<20).tolist(),expected)
+                    m=competition.inspect_render(dict(path=str(out),fps=30,duration=2.175,timeline=plan,
+                                                     qc={},intentional_silence=True))
+                    hashes.append(m['audio_hash'])
+                    self.assertTrue(m['silent'])
+                    self.assertEqual(m['frames'],65)
+            self.assertEqual(len(set(hashes)),1)  # visual-only clock leaves exact decoded silence alone
+            # Compare the same intentional card and its existing FFmpeg ASS
+            # overlay, with and without the requested break. The picture is
+            # dimmed underneath; the subtitle timing and visibility are not.
+            (root/'check.ass').write_text("""[Script Info]
+ScriptType: v4.00+
+PlayResX: 64
+PlayResY: 64
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,11,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,2,2,2,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.60,0:00:01.40,Default,,0,0,0,,TEST
+""",encoding='utf-8')
+            outputs=[]
+            for i,intervals in enumerate(([],breaks)):
+                plan=copy.deepcopy(base);plan[1].update(card=True)
+                out=root/f'caption-{i}.mp4'
+                with mock.patch.multiple(e,W=64,H=64,FPS=30,_ENC='libx264'), \
+                     mock.patch.dict(os.environ,EDITOR_RIFE='off'), \
+                     mock.patch.object(e,'master_audio',return_value='audio_master.m4a'):
+                    e.render(plan,[str(src)],infos,root,'silent.wav','check.ass',out,dict(style),'crop',None,None,intervals)
+                outputs.append(np.frombuffer(competition.decode_video(str(out)),np.uint8).reshape(-1,54,96))
+            untouched,interrupted=outputs
+            self.assertEqual((len(untouched),len(interrupted)),(65,65))
+            outside=[k for k in range(65) if not 1.025<=k/30<1.475]
+            unchanged=float(np.abs(untouched[outside].astype(float)-interrupted[outside]).mean())
+            self.assertLess(unchanged,2.)
+            # This is a pixel-readability guard, not OCR or human judgment.
+            # At 1.133s the ASS text is still visibly bright in the same
+            # pixels, even though its card background is now dimmed.
+            a,b=untouched[34]>190,interrupted[34]>190
+            self.assertGreater(int(a.sum()),5)
+            iou=float((a&b).sum()/(a|b).sum())
+            self.assertGreater(iou,.8)
+            before,after=float(np.median(untouched[34])),float(np.median(interrupted[34]))
+            self.assertLess(after,.2*before)
+            print(f"Card break: outside mean pixel error={unchanged:.3f}; subtitle mask IoU={iou:.3f}; "
+                  f"background median={before:.1f}->{after:.1f}")

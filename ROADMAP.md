@@ -134,7 +134,7 @@ media and investigate durable stage resume and preview-generation failure.
 
 ## Local v10 pilot
 
-Codex, v10/local-pilot from 459aaa8. Validate start_v10.bat on clean and previously paired Windows profiles, profile a real portrait edit and compare blind ratings across unfamiliar subjects.
+Codex, v10/local-pilot from 459aaa8. Validate start_v10.bat on clean and previously paired Windows profiles, profile a real standard landscape edit plus an explicit portrait control, and compare blind ratings across unfamiliar subjects.
 
 ## Core completion gates (owner's December 24 objective)
 
@@ -253,3 +253,9 @@ and real render (remaining static opener), now expand genuine reference
 coverage beyond two raw b-roll clips. Test multiple edited silent works,
 provenance and compact replay after media removal. Continue diverse
 authorized creative examples and independent matched human evaluation.
+
+Work log for review/feedback-delivery from f83adb43. Receipt-linked feedback,
+bounded automatic preferences, story retry guidance, payoff spacing, matte
+isolation and short title readability. Next, rerun held-out family chronology
+with real Qwen and verified source fixtures, then evaluate on the target
+Windows GPU and private Telegram. Matched independent preference remains open.
