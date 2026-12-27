@@ -1114,3 +1114,167 @@ class SpringCameraTracker:
         rect = self.crop_rect(arr.shape, cx=cx, cy=cy, safe_box=safe_box)
         proc = processor if processor is not None else get_gpu_processor("auto")
         return proc.crop_and_resize(arr, rect, (int(out_size[0]), int(out_size[1])))
+
+
+def process_frame_chain(
+    frame: np.ndarray,
+    *,
+    t: float = 0.0,
+    duration: float = 1.0,
+    camera_kw: dict[str, Any] | None = None,
+    color_params: dict[str, Any] | None = None,
+    grade_look: str | None = None,
+    grade_strength: float = 0.80,
+    no_glow: bool = False,
+    no_flash: bool = False,
+    prev_frame: np.ndarray | None = None,
+    transition_kind: str | None = None,
+    transition_progress: float = 0.0,
+    seed: int = 0,
+    processor: GPUFrameProcessor | None = None,
+) -> np.ndarray:
+    """Single-pass CUDA frame pipeline: camera FX + color grade/halation + transition.
+
+    Uploads the frame to the GPU ONCE, chains all supported tensor operations
+    directly on-device without intermediate CPU↔GPU copies, and downloads ONCE.
+    Falls back transparently to the exact CPU path when CUDA is unavailable.
+    """
+    proc = processor if processor is not None else get_gpu_processor("auto")
+    if not getattr(proc, "is_cuda", False):
+        out = frame
+        if camera_kw:
+            out = apply_camera_fx(out, t=t, duration=duration, seed=seed, processor=proc, **camera_kw)
+        if isinstance(color_params, dict) and color_params:
+            hal_s = 0.0 if no_glow else float(color_params.get("halation") or 0.0)
+            out = proc.grade_frame(
+                out,
+                contrast=float(color_params.get("contrast") or 0.0),
+                saturation=float(color_params.get("saturation") if color_params.get("saturation") is not None else 1.0),
+                gamma=float(color_params.get("gamma") if color_params.get("gamma") is not None else 1.0),
+                shadow_lift=float(color_params.get("shadow_lift") or 0.0),
+                highlight_rolloff=float(color_params.get("highlight_rolloff") if color_params.get("highlight_rolloff") is not None else 0.25),
+                shadows_bgr=tuple(color_params.get("shadows_bgr") or (0.0, 0.0, 0.0)),
+                midtones_bgr=tuple(color_params.get("midtones_bgr") or (0.0, 0.0, 0.0)),
+                highlights_bgr=tuple(color_params.get("highlights_bgr") or (0.0, 0.0, 0.0)),
+                bw=bool(float(color_params.get("bw_prob") or 0.0) >= 0.75),
+                halation_strength=hal_s,
+                vignette_strength=0.0,
+                grain_strength=0.0,
+                strength=float(grade_strength),
+                seed=seed,
+            )
+        elif isinstance(grade_look, str) and grade_look in COLOR_GRADES and grade_look != "neutral":
+            out = apply_grade_and_halation(
+                out, look=grade_look, strength=float(grade_strength),
+                no_glow=no_glow, vignette=0.0, grain=0.0, seed=seed, processor=proc,
+            )
+        if (prev_frame is not None and isinstance(transition_kind, str)
+                and transition_kind in TRANSITION_KINDS and transition_kind not in ("cut", "hard_cut")):
+            out = blend_transition(
+                prev_frame, out, float(transition_progress), kind=transition_kind,
+                no_flash=no_flash, no_glow=no_glow,
+                use_flow=(transition_kind == "flow_dissolve"), processor=proc,
+            )
+        return out
+
+    # --- Single-pass CUDA path: ONE upload, all FX on GPU, ONE download ---
+    h, w = frame.shape[:2]
+    t_cur = proc.to_tensor(frame)
+
+    if camera_kw:
+        ck = camera_kw
+        zoom = float(ck.get("zoom", 1.0))
+        punch = ck.get("punch")
+        punch_strength = float(ck.get("punch_strength", 0.16))
+        beats = ck.get("beats", ())
+        shake_strength = float(ck.get("shake_strength", 0.0))
+        whip_dir = ck.get("whip_dir")
+        whip_amount = float(ck.get("whip_amount", 0.0))
+        radial_blur = float(ck.get("radial_blur", 0.0))
+        chroma_strength = float(ck.get("chroma_strength", 0.0))
+        impact_strength = float(ck.get("impact_strength", 0.0))
+        velocity = float(ck.get("velocity", 1.0))
+        center = ck.get("center", (0.5, 0.5))
+
+        eff_zoom = max(0.5, min(2.5, zoom))
+        if punch in ("in", "out") and punch_strength > 1e-4:
+            eff_zoom *= spring_punch_zoom(t, punch_zoom=1.0 + punch_strength, direction=punch)
+        dx_n, dy_n, rot_deg, imp_env = (0.0, 0.0, 0.0, 0.0)
+        if beats and (shake_strength > 1e-4 or impact_strength > 1e-4):
+            dx_n, dy_n, rot_deg, imp_env = beat_impact_shake(t, beats=beats, strength=max(shake_strength, impact_strength), seed=seed)
+        shift_x = dx_n * w * (1.0 if shake_strength > 1e-4 else 0.0)
+        shift_y = dy_n * h * (1.0 if shake_strength > 1e-4 else 0.0)
+        rot_eff = rot_deg * (1.0 if shake_strength > 1e-4 else 0.0)
+        if whip_dir in _WHIP_ANGLES and whip_amount > 1e-4:
+            ang_rad = math.radians(_WHIP_ANGLES[whip_dir])
+            shift_x += math.cos(ang_rad) * whip_amount * w * 0.28
+            shift_y += math.sin(ang_rad) * whip_amount * h * 0.28
+        if abs(eff_zoom - 1.0) > 1e-3 or abs(shift_x) > 0.25 or abs(shift_y) > 0.25 or abs(rot_eff) > 0.05:
+            cx_px = float(center[0]) * w
+            cy_px = float(center[1]) * h
+            mat = cv2.getRotationMatrix2D((cx_px, cy_px), rot_eff, eff_zoom)
+            mat[0, 2] += shift_x
+            mat[1, 2] += shift_y
+            t_cur = proc.warp_affine(t_cur, mat, (w, h))
+        if whip_dir in _WHIP_ANGLES and whip_amount > 0.02:
+            blur_len = int(round(max(3.0, whip_amount * max(h, w) * 0.045)))
+            t_cur = proc.directional_blur(t_cur, _WHIP_ANGLES[whip_dir], blur_len)
+        eff_radial = radial_blur + (0.045 * max(0.0, velocity - 1.35)) + (0.05 * imp_env * impact_strength)
+        if eff_radial > 0.004:
+            t_cur = proc.radial_zoom_blur(t_cur, min(0.28, eff_radial), center=center, samples=5)
+        eff_chroma = chroma_strength * max(0.35, imp_env if beats else 1.0)
+        if eff_chroma > 0.001:
+            t_cur = proc.chromatic_aberration(t_cur, min(0.025, eff_chroma), center=center)
+
+    if isinstance(color_params, dict) and color_params:
+        hal_s = 0.0 if no_glow else float(color_params.get("halation") or 0.0)
+        t_cur = proc.grade_frame(
+            t_cur,
+            contrast=float(color_params.get("contrast") or 0.0),
+            saturation=float(color_params.get("saturation") if color_params.get("saturation") is not None else 1.0),
+            gamma=float(color_params.get("gamma") if color_params.get("gamma") is not None else 1.0),
+            shadow_lift=float(color_params.get("shadow_lift") or 0.0),
+            highlight_rolloff=float(color_params.get("highlight_rolloff") if color_params.get("highlight_rolloff") is not None else 0.25),
+            shadows_bgr=tuple(color_params.get("shadows_bgr") or (0.0, 0.0, 0.0)),
+            midtones_bgr=tuple(color_params.get("midtones_bgr") or (0.0, 0.0, 0.0)),
+            highlights_bgr=tuple(color_params.get("highlights_bgr") or (0.0, 0.0, 0.0)),
+            bw=bool(float(color_params.get("bw_prob") or 0.0) >= 0.75),
+            halation_strength=hal_s,
+            vignette_strength=0.0,
+            grain_strength=0.0,
+            strength=float(grade_strength),
+            seed=seed,
+        )
+    elif isinstance(grade_look, str) and grade_look in COLOR_GRADES and grade_look != "neutral":
+        spec = COLOR_GRADES[grade_look]
+        hal_s = 0.0 if no_glow else float(spec.get("halation_strength", 0.0))
+        t_cur = proc.grade_frame(
+            t_cur,
+            contrast=float(spec.get("contrast", 0.0)),
+            saturation=float(spec.get("saturation", 1.0)),
+            gamma=float(spec.get("gamma", 1.0)),
+            shadow_lift=float(spec.get("shadow_lift", 0.0)),
+            highlight_rolloff=float(spec.get("highlight_rolloff", 0.25)),
+            shadows_bgr=tuple(spec.get("shadows_bgr", (0.0, 0.0, 0.0))),
+            midtones_bgr=tuple(spec.get("midtones_bgr", (0.0, 0.0, 0.0))),
+            highlights_bgr=tuple(spec.get("highlights_bgr", (0.0, 0.0, 0.0))),
+            bw=bool(spec.get("bw", False)),
+            halation_strength=hal_s,
+            halation_threshold=float(spec.get("halation_threshold", 0.78)),
+            halation_radius=float(spec.get("halation_radius", 14.0)),
+            halation_tint_bgr=tuple(spec.get("halation_tint_bgr", (0.65, 0.85, 1.0))),
+            vignette_strength=0.0,
+            grain_strength=0.0,
+            strength=float(grade_strength),
+            seed=seed,
+        )
+
+    out = proc.from_tensor(t_cur, single=True)
+    if (prev_frame is not None and isinstance(transition_kind, str)
+            and transition_kind in TRANSITION_KINDS and transition_kind not in ("cut", "hard_cut")):
+        out = blend_transition(
+            prev_frame, out, float(transition_progress), kind=transition_kind,
+            no_flash=no_flash, no_glow=no_glow,
+            use_flow=(transition_kind == "flow_dissolve"), processor=proc,
+        )
+    return out

@@ -2166,3 +2166,194 @@ def detect_platform_crop_box(
         "ui_safe_box": ui_safe_box,
         "cropped": (x1, y1, x2, y2) != (0, 0, w, h),
     }
+
+
+def measure_viral_reference_video(
+    video_path: str | Path,
+    *,
+    max_seconds: float = 15.0,
+    sample_fps: float = 10.0,
+) -> dict[str, Any] | None:
+    """Measure REAL cut rhythm, pacing contrast, and color profile from a viral edit clip.
+
+    Samples frames via OpenCV (fast, bounded to ``max_seconds``) and extracts:
+      - ``cut_times``: detected shot boundaries in seconds
+      - ``median_shot_length``: true measured median cut duration
+      - ``intro_vs_drop_ratio``: opening shot length / fast-section shot length
+      - ``color_profile``: measured ``luminance``, ``contrast``, ``saturation``, ``bw_ratio``
+      - ``is_vertical``, ``duration``
+    """
+    try:
+        import cv2
+        from pathlib import Path
+    except ImportError:
+        return None
+    p = Path(video_path)
+    if not p.is_file() or p.stat().st_size < 1024:
+        return None
+    cap = cv2.VideoCapture(str(p))
+    if not cap.isOpened():
+        return None
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        if not math.isfinite(fps) or fps <= 1.0 or fps > 240.0:
+            fps = 30.0
+        stride = max(1, int(round(fps / max(2.0, float(sample_fps)))))
+        max_frames = int(round(fps * float(max_seconds)))
+        idx = 0
+        prev_hist = None
+        prev_small = None
+        cut_times: list[float] = []
+        lums: list[float] = []
+        contrasts: list[float] = []
+        sats: list[float] = []
+        bw_frames = 0
+        sampled = 0
+        w0, h0 = 0, 0
+
+        while idx < max_frames:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            if idx % stride == 0:
+                h0, w0 = frame.shape[:2]
+                small = cv2.resize(frame, (128, 72), interpolation=cv2.INTER_AREA)
+                hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+                gray = hsv[..., 2]
+                sat = hsv[..., 1]
+                hist = cv2.calcHist([hsv], [0, 1], None, [16, 8], [0, 180, 0, 256])
+                cv2.normalize(hist, hist)
+                t_now = idx / fps
+                if prev_hist is not None and prev_small is not None:
+                    corr = float(cv2.compareHist(prev_hist, hist, cv2.HISTCMP_CORREL))
+                    mad = float(np.mean(np.abs(small.astype(np.float32) - prev_small.astype(np.float32))))
+                    if (corr < 0.62 and mad > 20.0) or mad > 40.0 or corr < 0.25:
+                        if not cut_times or (t_now - cut_times[-1]) >= 0.14:
+                            cut_times.append(round(t_now, 3))
+                prev_hist = hist
+                prev_small = small
+                lums.append(float(np.mean(gray)) / 255.0)
+                contrasts.append(float(np.std(gray)) / 128.0)
+                s_mean = float(np.mean(sat)) / 255.0
+                sats.append(s_mean)
+                if s_mean < 0.08:
+                    bw_frames += 1
+                sampled += 1
+            idx += 1
+    finally:
+        cap.release()
+
+    if sampled < 4:
+        return None
+    dur = idx / fps
+    boundaries = [0.0, *cut_times, dur]
+    shot_durs = [b - a for a, b in zip(boundaries[:-1], boundaries[1:]) if b - a >= 0.12]
+    med_shot = float(np.median(shot_durs)) if shot_durs else min(2.0, dur)
+    intro_shot = float(shot_durs[0]) if shot_durs else med_shot
+    fast_shots = sorted(shot_durs)[max(0, len(shot_durs) // 4): max(1, len(shot_durs) // 2 + 1)]
+    fast_med = float(np.median(fast_shots)) if fast_shots else med_shot
+    return {
+        "duration": round(dur, 2),
+        "is_vertical": bool(h0 > w0),
+        "cut_count": len(cut_times),
+        "cut_times": cut_times,
+        "median_shot_length": round(med_shot, 3),
+        "intro_shot_length": round(intro_shot, 3),
+        "intro_vs_drop_ratio": round(intro_shot / max(0.15, fast_med), 3),
+        "color_profile": {
+            "luminance": round(float(np.mean(lums)), 4),
+            "contrast": round(float(np.mean(contrasts)), 4),
+            "saturation": round(float(np.mean(sats)), 4),
+            "bw_ratio": round(bw_frames / max(1, sampled), 4),
+        },
+    }
+
+
+def deconstruct_top_viral_edits(
+    top_performers: Sequence[dict[str, Any]],
+    cache_dir: str | Path,
+    *,
+    max_samples: int = 2,
+    ytdlp_prefix: Sequence[str] | None = None,
+    timeout: float = 25.0,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    """Sample up to ``max_samples`` top viral edits (video-only, <=15s) and extract real editing measurements.
+
+    Caches measurements by URL hash under ``<cache_dir>/viral_dna/`` so repeated
+    prompts reuse measured style profiles instantly without re-downloading.
+    """
+    if not top_performers or max_samples <= 0:
+        return {"measured_count": 0, "samples": []}
+    import hashlib
+    import tempfile
+    from pathlib import Path
+    dna_dir = Path(cache_dir) / "viral_dna"
+    dna_dir.mkdir(parents=True, exist_ok=True)
+    prefix = list(ytdlp_prefix) if ytdlp_prefix else [sys.executable, "-m", "yt_dlp"]
+    samples: list[dict[str, Any]] = []
+
+    for row in list(top_performers)[: max_samples * 2]:
+        if len(samples) >= max_samples or _deadline_expired(deadline):
+            break
+        if not isinstance(row, dict):
+            continue
+        url = str(row.get("url") or "").strip()
+        if not url.startswith(("https://", "http://")):
+            continue
+        key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+        cache_json = dna_dir / f"{key}.json"
+        if cache_json.is_file():
+            try:
+                cached = json.loads(cache_json.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and cached.get("median_shot_length"):
+                    samples.append(cached)
+                    continue
+            except (OSError, ValueError):
+                pass
+        with tempfile.TemporaryDirectory(prefix=f"vdna_{key}_", dir=str(dna_dir)) as td:
+            out_tmpl = str(Path(td) / "ref.%(ext)s")
+            cmd = [
+                *prefix,
+                "-f", "bv[height<=720][acodec=none]/bv[acodec=none]/bv[height<=720]/worstvideo",
+                "--download-sections", "*0-15",
+                "--no-playlist",
+                "--max-filesize", "12M",
+                "--socket-timeout", "10",
+                "--retries", "1",
+                "--no-warnings",
+                "-o", out_tmpl,
+                "--", url,
+            ]
+            try:
+                subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=float(timeout), check=False)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            vids = [p for p in Path(td).iterdir() if p.is_file() and p.stat().st_size > 2048]
+            if not vids:
+                continue
+            measured = measure_viral_reference_video(vids[0], max_seconds=15.0)
+            if measured:
+                measured["platform"] = row.get("platform")
+                measured["title"] = str(row.get("title") or "")[:100]
+                measured["views"] = row.get("views", 0)
+                try:
+                    cache_json.write_text(json.dumps(measured), encoding="utf-8")
+                except OSError:
+                    pass
+                samples.append(measured)
+
+    if not samples:
+        return {"measured_count": 0, "samples": []}
+    return {
+        "measured_count": len(samples),
+        "samples": samples,
+        "median_shot_length": round(float(np.median([s["median_shot_length"] for s in samples])), 3),
+        "intro_vs_drop_ratio": round(float(np.median([s["intro_vs_drop_ratio"] for s in samples])), 3),
+        "color_profile": {
+            "luminance": round(float(np.mean([s["color_profile"]["luminance"] for s in samples])), 4),
+            "contrast": round(float(np.mean([s["color_profile"]["contrast"] for s in samples])), 4),
+            "saturation": round(float(np.mean([s["color_profile"]["saturation"] for s in samples])), 4),
+            "bw_ratio": round(float(np.mean([s["color_profile"]["bw_ratio"] for s in samples])), 4),
+        },
+    }

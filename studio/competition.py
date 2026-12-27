@@ -800,7 +800,10 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
     enabled = opts.get("ai", True) and os.getenv("EDITOR_AI") != "off"
     configured=os.getenv('EDITOR_CANDIDATES')
     if configured is None:
-        configured={"quick":"1","masterpiece":"4"}.get(opts.get("quality"))
+        if isinstance(opts.get("candidates"), int) and 1 <= opts["candidates"] <= 4:
+            configured = str(opts["candidates"])
+        else:
+            configured = {"quick": "1", "fast": "1", "director": "2", "masterpiece": "4"}.get(opts.get("quality"))
     count=int(configured) if configured is not None else BASELINE_CANDIDATES
     if not 1 <= count <= 4:
         raise ValueError('EDITOR_CANDIDATES must be 1 through 4')

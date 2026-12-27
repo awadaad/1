@@ -54,7 +54,19 @@ MUSIC_OPTIONS: tuple[tuple[str, str], ...] = (
     ("nomusic", "🔇 No Music"),
 )
 
-MENU_SECTIONS: tuple[str, ...] = ("main", "style", "format", "length", "platforms", "music")
+QUALITY_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("fast", "⚡ Fast (1 cut · ~2 min)"),
+    ("director", "🎬 Director (2 cuts · A/B)"),
+    ("masterpiece", "🏆 Masterpiece (4 cuts)"),
+)
+
+QUALITY_TO_CANDIDATES: dict[str, int] = {
+    "fast": 1,
+    "director": 2,
+    "masterpiece": 4,
+}
+
+MENU_SECTIONS: tuple[str, ...] = ("main", "style", "format", "length", "platforms", "music", "quality")
 
 REMIX_PRESETS: dict[str, dict[str, Any]] = {
     "faster": {
@@ -88,6 +100,7 @@ _SECTION_MAP: dict[str, tuple[str, tuple[tuple[str, str], ...], int]] = {
     "length": ("⏱ Select Target Length", LENGTH_OPTIONS, 3),
     "platforms": ("🌐 Select Discovery Platforms", PLATFORM_OPTIONS, 2),
     "music": ("🎵 Select Music Mode", MUSIC_OPTIONS, 1),
+    "quality": ("⚡ Speed & Quality Mode", QUALITY_OPTIONS, 1),
 }
 
 _OPTION_LABELS: dict[str, dict[str, str]] = {
@@ -140,6 +153,16 @@ def _current_setting(cfg: Mapping[str, Any] | None, section: str) -> str:
         if c.get("allow_online_trending", True) is False:
             return "library"
         return "trending"
+    if section == "quality":
+        explicit = str(c.get("quality_mode") or "").strip().casefold()
+        if explicit in _OPTION_LABELS["quality"]:
+            return explicit
+        cand = c.get("candidates")
+        if cand == 1:
+            return "fast"
+        if cand == 4:
+            return "masterpiece"
+        return "director"
     return ""
 
 
@@ -174,6 +197,7 @@ def build_main_menu(
     length = _current_setting(cfg, "length")
     platforms = _current_setting(cfg, "platforms")
     music = _current_setting(cfg, "music")
+    quality = _current_setting(cfg, "quality")
 
     lines = [
         "🎛️ EditorAI Control Center",
@@ -183,6 +207,7 @@ def build_main_menu(
         f"• Length: {length}s",
         f"• Platforms: {_short_label('platforms', platforms)}",
         f"• Music: {_short_label('music', music)}",
+        f"• Speed/Quality: {_short_label('quality', quality)}",
     ]
     if active_job:
         lines.append(f"• Active: {str(active_job)[:60]}")
@@ -205,6 +230,7 @@ def build_main_menu(
             ],
             [
                 _btn(f"🎵 Music: {music}", "ux:nav:music"),
+                _btn(f"⚡ Mode: {quality}", "ux:nav:quality"),
             ],
             [
                 _btn("📊 Status", "ux:action:status"),
@@ -253,7 +279,7 @@ def parse_ux_callback(callback_data: str | None) -> dict[str, str] | None:
     if len(parts) < 2 or not parts[0]:
         return None
     kind = parts[0].casefold()
-    if kind in ("nav", "action", "style", "format", "length", "platforms", "music", "cancel"):
+    if kind in ("nav", "action", "style", "format", "length", "platforms", "music", "quality", "cancel"):
         return {"kind": kind, "value": ":".join(parts[1:]).strip()}
     if kind in ("remix", "rate") and len(parts) >= 3:
         return {"kind": kind, "oid": parts[1].strip(), "value": parts[2].strip()}
@@ -340,6 +366,9 @@ def apply_menu_callback(
             updated["music_mode"] = norm_val
             updated["automusic"] = norm_val != "nomusic"
             updated["allow_online_trending"] = norm_val == "trending"
+        elif kind == "quality":
+            updated["quality_mode"] = norm_val
+            updated["candidates"] = QUALITY_TO_CANDIDATES.get(norm_val, 2)
 
         changed = (prev != norm_val) or (kind == "music" and "music_mode" not in (cfg or {}))
         text, kb = build_settings_keyboard(kind, updated)

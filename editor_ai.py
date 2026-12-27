@@ -31,7 +31,7 @@ if hasattr(sys.stdout,"reconfigure"):
     sys.stdout.reconfigure(errors="backslashreplace")
 
 import numpy as np
-from studio import composition, sections, picker, timing, tracking, competition, momentum, director, references, titles as title_guard, score as soundtrack, social_sources, fx_engine, gpu_compositor, sound_design, edit_styles, telegram_ux
+from studio import composition, sections, picker, timing, tracking, competition, momentum, director, references, titles as title_guard, score as soundtrack, social_sources, fx_engine, gpu_compositor, sound_design, edit_styles, telegram_ux, flow_engine
 from studio.runtime import fetch_asset, verified_segmentation_bytes
 from studio.analysis_memo import AnalysisMemo, SourceChanged, stat_signature
 from studio.jobs import JobJournal,JobPersistenceError,AlbumPersistenceError
@@ -11797,10 +11797,12 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                     if len(echo_hist) > 7:
                         echo_hist.pop(0)
                 if not p.get("tmpl") and style.get("looks", True):
-                    # Pro blueprint FX: camera punch/impact shake/radial blur/chromatic aberration
+                    # Single-pass CUDA frame pipeline: camera FX + cinema grade/halation + transition
+                    # (uploads once to RTX 3080 Ti, chains on-device, downloads once).
                     fx_tags = set(p.get("fx_tags") or ())
                     impact_s = float(p.get("impact_strength") or 0.0)
                     zmove = p.get("zoom_move") or ""
+                    cam_kw = None
                     if impact_s > 0.05 or fx_tags or zmove in ("punch_in", "punch_out", "slam_zoom"):
                         punch_dir = ("in" if zmove in ("punch_in", "slam_zoom")
                                      else ("out" if zmove == "punch_out" else None))
@@ -11810,70 +11812,60 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                         radial_s = (0.35 * impact_s if ("radial_blur" in fx_tags or zmove == "slam_zoom") and t < 0.22 else 0.0)
                         chroma_s = (0.45 * impact_s if ({"chromatic_split", "chroma_split", "chromatic"} & fx_tags) and t < 0.22 else 0.0)
                         if punch_dir or shake_s > 0 or radial_s > 0 or chroma_s > 0:
-                            out = fx_engine.apply_camera_fx(
-                                out, t=t, duration=max(0.05, T),
+                            cam_kw = dict(
                                 punch=punch_dir, punch_strength=punch_amp,
                                 beats=p.get("beats", ()), shake_strength=shake_s,
                                 radial_blur=radial_s, chroma_strength=chroma_s,
                                 impact_strength=impact_s, velocity=float(vel[i]),
-                                seed=pi * 997 + i, processor=gpu_proc)
-                    # Cinema grade & halation: prefer continuous synthesized color_params via GPUFrameProcessor,
-                    # falling back to named look via fx_engine (always respecting no_glow).
-                    c_params = style.get("color_params")
-                    grade_look = p.get("grade_look") or style.get("grade_look")
-                    if (isinstance(c_params, dict) and c_params and style.get("grade", True)
-                            and gpu_proc is not None and not p.get("grade_look")):
-                        bw_flag = bool(float(c_params.get("bw_prob") or 0.0) >= 0.75)
-                        hal_s = 0.0 if style.get("no_glow") else float(c_params.get("halation") or 0.0)
-                        out = gpu_proc.grade_frame(
-                            out,
-                            contrast=float(c_params.get("contrast") or 0.0),
-                            saturation=float(c_params.get("saturation") if c_params.get("saturation") is not None else 1.0),
-                            gamma=float(c_params.get("gamma") if c_params.get("gamma") is not None else 1.0),
-                            shadow_lift=float(c_params.get("shadow_lift") or 0.0),
-                            highlight_rolloff=float(c_params.get("highlight_rolloff") if c_params.get("highlight_rolloff") is not None else 0.25),
-                            shadows_bgr=tuple(c_params.get("shadows_bgr") or (0.0, 0.0, 0.0)),
-                            midtones_bgr=tuple(c_params.get("midtones_bgr") or (0.0, 0.0, 0.0)),
-                            highlights_bgr=tuple(c_params.get("highlights_bgr") or (0.0, 0.0, 0.0)),
-                            bw=bw_flag,
-                            halation_strength=hal_s,
-                            vignette_strength=0.0,
-                            grain_strength=0.0,
-                            strength=float(style.get("grade_strength", 0.80)),
-                            seed=pi * 1009 + i,
-                        )
-                    elif (isinstance(grade_look, str) and grade_look in fx_engine.COLOR_GRADES
-                            and grade_look != "neutral" and style.get("grade", True)):
-                        out = fx_engine.apply_grade_and_halation(
-                            out, look=grade_look,
-                            strength=float(style.get("grade_strength", 0.78)),
-                            no_glow=bool(style.get("no_glow")),
-                            vignette=0.0, grain=0.0,
-                            seed=pi * 1009 + i, processor=gpu_proc)
-                    # Pro inter-shot transition (whip-pan directional blur, zoom-through, flow dissolve, flash)
+                            )
+                    c_params = style.get("color_params") if (style.get("grade", True) and not p.get("grade_look")) else None
+                    grade_look = (p.get("grade_look") or style.get("grade_look")) if style.get("grade", True) else None
                     tr_kind = p.get("transition_in")
-                    if (last_frame is not None and isinstance(tr_kind, str)
-                            and tr_kind in fx_engine.TRANSITION_KINDS and tr_kind not in ("cut", "hard_cut")):
+                    tr_active = (
+                        last_frame is not None and isinstance(tr_kind, str)
+                        and tr_kind in fx_engine.TRANSITION_KINDS and tr_kind not in ("cut", "hard_cut")
+                    )
+                    tr_prog = 0.0
+                    if tr_active:
                         tr_dur = min(float(p.get("transition_dur") or 0.20), max(0.06, T * 0.35))
                         if t < tr_dur:
-                            out = fx_engine.blend_transition(
-                                last_frame, out, clamp(t / max(1e-3, tr_dur), 0.0, 1.0),
-                                kind=tr_kind,
-                                no_flash=bool(style.get("no_flash")),
-                                no_glow=bool(style.get("no_glow")),
-                                use_flow=(tr_kind == "flow_dissolve"),
-                                processor=gpu_proc)
-                    # Safe-margin kinetic typography overlay when requested by blueprint/shot
+                            tr_prog = clamp(t / max(1e-3, tr_dur), 0.0, 1.0)
+                        else:
+                            tr_active = False
+                    if cam_kw or (isinstance(c_params, dict) and c_params) or (grade_look and grade_look != "neutral") or tr_active:
+                        out = fx_engine.process_frame_chain(
+                            out, t=t, duration=max(0.05, T),
+                            camera_kw=cam_kw,
+                            color_params=(c_params if isinstance(c_params, dict) and c_params else None),
+                            grade_look=(grade_look if grade_look in fx_engine.COLOR_GRADES else None),
+                            grade_strength=float(style.get("grade_strength", 0.80 if c_params else 0.78)),
+                            no_glow=bool(style.get("no_glow")),
+                            no_flash=bool(style.get("no_flash")),
+                            prev_frame=(last_frame if tr_active else None),
+                            transition_kind=(tr_kind if tr_active else None),
+                            transition_progress=tr_prog,
+                            seed=pi * 1009 + i,
+                            processor=gpu_proc,
+                        )
+                    # Safe-margin kinetic typography (behind subject when foreground mask exists)
                     kt = p.get("kinetic_title")
                     if isinstance(kt, dict) and kt.get("text"):
                         kt_start = float(kt.get("start", 0.0))
                         kt_dur = float(kt.get("duration", min(1.3, T)))
                         if kt_start <= t <= kt_start + kt_dur:
-                            out = fx_engine.render_kinetic_title(
-                                out, str(kt["text"]), t=t - kt_start, duration=max(0.1, kt_dur),
+                            _draw_kt = lambda img: fx_engine.render_kinetic_title(
+                                img, str(kt["text"]), t=t - kt_start, duration=max(0.1, kt_dur),
                                 style=str(kt.get("style") or style.get("title_style") or "impact"),
                                 no_glow=bool(style.get("no_glow")),
                                 safe_margins=(H > W))
+                            sub_mask = pfx.mask(out, (pi, i // 2)) if pfx is not None else None
+                            if sub_mask is not None:
+                                out = flow_engine.apply_subject_depth_layer(
+                                    out, sub_mask, title_fn=_draw_kt,
+                                    bg_blur=2.2, bg_dim=0.14, rim_glow=0.18,
+                                    no_glow=bool(style.get("no_glow")), processor=gpu_proc)
+                            else:
+                                out = _draw_kt(out)
                 if i == n - 1:
                     last_frame = out.copy()
                 if tfx is not None:
@@ -16157,33 +16149,49 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
     admitted_sources={}
     # Only reusable raw observations: no identity decisions or candidate
     # scores. Model asset availability changes invalidate a prior observation.
-    for k, (p, inf) in enumerate(pairs):
-        sig=signatures[k]
+    # Parallel multi-core clip analysis (OpenCV/NumPy release the GIL) while preserving
+    # exact source order, path integrity checks, and memo reuse semantics.
+    def _analyze_one(k):
+        p, inf = pairs[k]
+        sig = signatures[k]
         if source_guard:
-            admitted_sources[source_indices[k]]=sig
+            admitted_sources[source_indices[k]] = sig
             if source_guard_memo is not None:
                 try:
-                    admitted_sources[source_indices[k]]=source_guard_memo.source(p)
-                except (OSError,ValueError):
-                    pass  # no fingerprint: no source-audio repair proof
+                    admitted_sources[source_indices[k]] = source_guard_memo.source(p)
+                except (OSError, ValueError):
+                    pass
         def examine():
             progress(f"🔍 Analysing video {k + 1}/{len(pairs)} (motion, faces, sound)…", stage=True)
             return analyze(str(sig[0]) if sig is not None else p, inf, progress)
         if sig is not None:
             def assert_path():
-                try: unchanged=Path(p).resolve(strict=True)==sig[0]
-                except OSError: unchanged=False
+                try: unchanged = Path(p).resolve(strict=True) == sig[0]
+                except OSError: unchanged = False
                 if not unchanged:
                     raise SourceChanged("Source path changed after metadata admission")
             assert_path()
-            raw,reused=memo.get(sig,"raw",source_analysis_config(inf),examine)
+            raw, reused = memo.get(sig, "raw", source_analysis_config(inf), examine)
             assert_path()
         else:
-            raw,reused=examine(),False
+            raw, reused = examine(), False
+        return k, raw, reused
+
+    if len(pairs) > 1 and os.getenv("EDITOR_PARALLEL_ANALYZE", "1") != "0":
+        from concurrent.futures import ThreadPoolExecutor
+        n_workers = min(4, len(pairs), max(2, (os.cpu_count() or 2) // 2))
+        progress(f"🔍 Analysing {len(pairs)} videos in parallel ({n_workers} workers)…", stage=True)
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            analyzed_items = list(pool.map(_analyze_one, range(len(pairs))))
+    else:
+        analyzed_items = [_analyze_one(k) for k in range(len(pairs))]
+
+    for k, raw, reused in analyzed_items:
+        p, inf = pairs[k]
         if reused:
-            progress(f"Reusing verified source analysis {k + 1}/{len(pairs)}…",stage=True)
+            progress(f"Reusing verified source analysis {k + 1}/{len(pairs)}…", stage=True)
         ans.append(raw)
-        source_review[source_indices[k]]["analysis_reused"]=reused
+        source_review[source_indices[k]]["analysis_reused"] = reused
         ans[-1]["source_index"] = source_indices[k]
         source_review[source_indices[k]].update(quality=round(float(ans[-1].get("qclip", 1)), 4),
             quality_reasons=list(ans[-1].get("qreasons") or []),
@@ -16664,6 +16672,21 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
             ai_director = director.AIDirectorOrchestrator(ask=(ai_json if AI.get("ok") else None))
             edit_dna = (insp or {}).get("edit_dna") or o.get("_edit_dna")
             top_refs = (insp or {}).get("top_performers") or ((edit_dna or {}).get("top_performers") if isinstance(edit_dna, dict) else None) or []
+            # Measure actual cut rhythm & color profile from up to 2 top viral edits (cached by URL hash)
+            if (top_refs and o.get("inspire") and os.getenv("EDITOR_VIRAL_SAMPLE", "0") == "1"
+                    and isinstance(edit_dna, dict) and edit_dna.get("shot_length_source") != "measured_video"):
+                try:
+                    measured_v = social_sources.deconstruct_top_viral_edits(
+                        top_refs, CACHE, max_samples=2, ytdlp_prefix=_ytdlp(), timeout=18.0)
+                    if measured_v.get("measured_count"):
+                        edit_dna = dict(edit_dna,
+                                        median_shot_length=measured_v["median_shot_length"],
+                                        shot_length_source="measured_video",
+                                        intro_vs_drop_ratio=measured_v["intro_vs_drop_ratio"],
+                                        measured_color_profile=measured_v["color_profile"])
+                        log(f"Measured {measured_v['measured_count']} live viral edit(s): median shot {measured_v['median_shot_length']:.2f}s")
+                except Exception as ex_vd:
+                    log("viral reference deconstruction skipped:", type(ex_vd).__name__)
             ref_dna = ai_director.synthesize_reference_blueprint(references=top_refs, edit_dna=edit_dna)
             avg_mot = float(np.mean([np.mean(a["motion"]) for a in ans if len(a.get("motion", []))])) if ans else 2.5
             footage_summary = {
@@ -16833,6 +16856,14 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                 raise
             except Exception as ex_fx:
                 log("Director FX motivation fallback:", ex_fx)
+        # Align clip action peaks to beat drops and match whip directions to real optical flow
+        if not o.get("template") and style.get("looks", True):
+            try:
+                flow_res = flow_engine.sequence_shots_by_flow(plan, ans, step=STEP)
+                if flow_res.get("peaks_aligned") or flow_res.get("flows_matched"):
+                    log(f"Motion-flow choreography: {flow_res['peaks_aligned']} action peaks aligned, {flow_res['flows_matched']} flow whips matched")
+            except Exception as ex_fl:
+                log("Motion-flow sequencing skipped:", type(ex_fl).__name__)
         if not o.get("template"):
             try:
                 o["_review"] = review_edit(plan, ans, srcs, music, progress, style.get("_attacks", ()))
@@ -18431,7 +18462,7 @@ class Bot:
         with getattr(self,"lock",None) or nullcontext():
             c=self.chat_cfg(chat)
             prefs={k:scalar(c.get(k,DEFAULTS[k]),DEFAULTS[k]) for k in DEFAULTS}
-            for k in ("song","song_at","style_profile","template","watermark"):
+            for k in ("song","song_at","style_profile","template","watermark","platforms","music_mode","quality_mode","candidates"):
                 prefs[k]=scalar(c.get(k))
             prefs["ai"]=c.get("ai",True) is not False
             learned = momentum.learned_defaults(c.get("corrections", []))
@@ -20095,6 +20126,10 @@ class Bot:
                 opts["allow_online_trending"] = False
             elif prefs.get("music_mode") == "nomusic" and not parse_opts(job["text"]).get("song"):
                 opts["original"] = True
+            if prefs.get("quality_mode"):
+                opts["quality"] = prefs["quality_mode"]
+            if isinstance(prefs.get("candidates"), int) and 1 <= prefs["candidates"] <= 4:
+                opts["candidates"] = prefs["candidates"]
             if prefs.get("watermark"):
                 opts["watermark"] = prefs["watermark"]
             if completed or opts.get("original"):
@@ -21345,16 +21380,31 @@ def gather_footage(name, dest_dir, progress=None, n_videos=8, per_video=3, clip_
 
     def search_set(queries,limit=None):
         nonlocal query_count
-        added=0
+        batch=[]
         for query in queries:
-            if not alive() or query_count>=budget["queries"] or (limit is not None and added>=limit):break
+            if not alive() or query_count>=budget["queries"] or (limit is not None and len(batch)>=limit):break
             key=(acquisition.normalized(query.get("query")),bool(query.get("allow_shorts")))
             if not key[0] or key in searched:continue
-            searched.add(key);query_count+=1;added+=1
-            notify(f"Discovery query {query_count}/{budget['queries']} · {query['query']}")
-            for e in _search(query["query"],int(query.get("n_res") or 12),"yt"):
-                add_candidate(e,query)
-        return added
+            searched.add(key);query_count+=1
+            batch.append(query)
+        if not batch:
+            return 0
+        if len(batch)>1 and os.getenv("EDITOR_PARALLEL_SEARCH","1")!="0":
+            from concurrent.futures import ThreadPoolExecutor
+            notify(f"Searching {len(batch)} queries in parallel ({query_count}/{budget['queries']})…")
+            def _run_q(q_):
+                return q_, (_search(q_["query"], int(q_.get("n_res") or 12), "yt") if alive() else [])
+            with ThreadPoolExecutor(max_workers=min(4, len(batch))) as pool:
+                results = list(pool.map(_run_q, batch))
+            for q_, rows_ in results:
+                for e in rows_:
+                    add_candidate(e, q_)
+        else:
+            for query in batch:
+                notify(f"Discovery query {query_count}/{budget['queries']} · {query['query']}")
+                for e in _search(query["query"],int(query.get("n_res") or 12),"yt"):
+                    add_candidate(e,query)
+        return len(batch)
 
     def handle_hints():
         nonlocal query_count
@@ -21649,9 +21699,10 @@ def _remote_receipts(stage, ident, requested=None):
     Receipt timestamps identify the requested interval, not exact first-frame PTS.
     """
     out={}
+    raw_ident = ident.split(":", 1)[1] if (isinstance(ident, str) and ":" in ident) else ident
     for fields in _remote_receipt_rows(stage):
         try:
-            if fields[0]!=ident:
+            if fields[0] not in (ident, raw_ident):
                 continue
             if requested is None:
                 if len(fields)!=2:
@@ -21819,7 +21870,8 @@ def _remote_clip_commit(path,dest,ident,a,proof):
     if not _remote_clip_proof_unchanged(path,proof):
         DL_ERRORS.append("Downloaded footage changed before admission; not admitted.")
         return None
-    dst=dest/f"{ident}_{a:.1f}_{secrets.token_hex(8)}.mp4"
+    safe_ident = re.sub(r"[^A-Za-z0-9_-]", "_", str(ident))
+    dst=dest/f"{safe_ident}_{a:.1f}_{secrets.token_hex(8)}.mp4"
     reserved=committed=False
     try:
         with dst.open("xb"):
@@ -21939,17 +21991,19 @@ def _download_moments(picks, dest_dir, name, per_video, clip_len, progress, done
             DL_ERRORS.append(message);log("download:",message)
             if progress:progress(message,stage=True)
         return True
-    for vi,e in enumerate(picks):
+    def _valid_ident(v):
+        return isinstance(v, str) and (
+            bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", v)) or acquisition.is_valid_candidate_id(v)
+        )
+
+    def _download_one(vi, e):
         _remote_cancel_check()
         if YT_BLOCK["bot"] or deadline_stop():
-            break
+            return []
         ident=e.get("id") if isinstance(e,dict) else None
-        if not isinstance(ident,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}",ident):
+        if not _valid_ident(ident):
             DL_ERRORS.append("Source identity unavailable; no download attempted.")
-            continue
-        if ident in done_ids:
-            continue
-        done_ids.add(ident)
+            return []
         try:
             url=e.get("url") or ""
             u=urlsplit(url)
@@ -21961,12 +22015,12 @@ def _download_moments(picks, dest_dir, name, per_video, clip_len, progress, done
                 raise ValueError()
         except (ValueError,TypeError,OverflowError,AttributeError):
             DL_ERRORS.append("Source identity or duration is unavailable; no unbounded download attempted.")
-            continue
+            return []
         if deadline_stop():
-            break
+            return []
         requested=_requested_moments(e,m,dur,per_video,clip_len)
         if not requested:
-            continue
+            return []
         license_claim="".join(c if c.isprintable() else " " for c in str(m.get("license") or "")[:160]).strip()
         meta={"vid":ident,"title":m.get("title") or e.get("title",""),"channel":e.get("channel",""),
               "official":e.get("official",False),"rel":e.get("rel",0),"channel_id":e.get("channel_id",""),
@@ -22001,8 +22055,6 @@ def _download_moments(picks, dest_dir, name, per_video, clip_len, progress, done
                     proof=_remote_clip_proof(path,missing[a]-a)
                     if proof is not None:
                         retain(path,a,missing[a],proof,"section_receipt")
-            # Always admit valid receipts from the in-flight attempt first.
-            # The soft deadline only prevents *new* remote retrieval.
             if not YT_BLOCK["bot"] and deadline_stop():
                 break
             if len(accepted)<len(requested):
@@ -22012,9 +22064,6 @@ def _download_moments(picks, dest_dir, name, per_video, clip_len, progress, done
                 log("download:",message)
                 if progress:
                     progress(message)
-        # Preserve the old bounded short-video fallback only when no section
-        # succeeded, and only through the same video-only, nonblocked route.
-        # Never download a full video merely to top up a partial success.
         if not accepted and not terminal and dur<=420 and not YT_BLOCK["bot"] and not deadline_stop():
             _remote_cancel_check()
             if progress:
@@ -22045,10 +22094,56 @@ def _download_moments(picks, dest_dir, name, per_video, clip_len, progress, done
                             proof=None
                         if proof is not None:
                             retain(clip,a,b,proof,"whole_local_cut")
-        out.extend(accepted[a] for a in sorted(accepted))
+        return [accepted[a] for a in sorted(accepted)]
+
+    # Collect valid unseen picks without mutating done_ids ahead of deadline/bot checks
+    work_items = []
+    seen_batch = set()
+    for vi, e in enumerate(picks):
         _remote_cancel_check()
-        if not YT_BLOCK["bot"] and deadline_stop():
+        if YT_BLOCK["bot"] or deadline_stop():
             break
+        ident = e.get("id") if isinstance(e, dict) else None
+        if not _valid_ident(ident):
+            DL_ERRORS.append("Source identity unavailable; no download attempted.")
+            continue
+        if ident in done_ids or ident in seen_batch:
+            continue
+        seen_batch.add(ident)
+        work_items.append((vi, e, ident))
+
+    if not work_items:
+        return out
+
+    # Probe pick 0 first so a YouTube bot-block or tight deadline never launches
+    # wasted parallel requests or marks unstarted picks as done; once pick 0 clears
+    # cleanly, download picks 1..N in parallel.
+    first_vi, first_e, first_ident = work_items[0]
+    done_ids.add(first_ident)
+    out.extend(_download_one(first_vi, first_e))
+    _remote_cancel_check()
+    rest = work_items[1:]
+    if not rest or YT_BLOCK["bot"] or deadline_stop():
+        return out
+
+    if len(rest) > 1 and os.getenv("EDITOR_PARALLEL_DOWNLOAD", "1") != "0":
+        for _, _, id_ in rest:
+            done_ids.add(id_)
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(3, len(rest))) as pool:
+            futs = [pool.submit(_download_one, vi, e) for vi, e, _ in rest]
+            for f in futs:
+                out.extend(f.result())
+    else:
+        for vi, e, id_ in rest:
+            _remote_cancel_check()
+            if YT_BLOCK["bot"] or deadline_stop():
+                break
+            done_ids.add(id_)
+            out.extend(_download_one(vi, e))
+            _remote_cancel_check()
+            if not YT_BLOCK["bot"] and deadline_stop():
+                break
     return out
 
 
