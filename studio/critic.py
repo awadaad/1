@@ -28,9 +28,9 @@ def watch(frames, samples, fps, timeline):
         accent=min(1.,float(attack[max(0,j-4):j+6].max(initial=0)/scale))
         jump=float(change[neighborhood].max()/128)
         cost=float(loss+.7*bloom+.35*jump*(1-accent))
-        joins.append(dict(index=i,time_s=round(k/fps,4),kind=shot.get('tin'),cost=round(cost,4),
+        joins.append(dict(index=i,time_s=round(k/fps,4),kind=(shot.get('transition_in') if shot.get('transition_in') not in ('cut',None) else shot.get('tin')),cost=round(cost,4),
                           accent=round(accent,3),detail_loss=round(float(loss),3)))
-    decorated=[x for x in joins if x['kind'] in ('flash','zoom','whip','blur','dip','spin') and x['cost']>.22]
+    decorated=[x for x in joins if x['kind'] in ('flash','zoom','whip','blur','dip','spin','zoom_through','dissolve','flow_dissolve') and x['cost']>.22]
     return dict(joins=joins,weak=max(decorated,key=lambda j:j['cost'],default=None),
                 mean_cost=round(float(np.mean([x['cost'] for x in joins])),4) if joins else 0,
                 shot_evidence=motion_evidence(change,detail,attack,scale,fps,timeline))
@@ -779,3 +779,70 @@ def validate_repair(reply,joins):
     allowed={j["index"]:j for j in joins if j["kind"] in ("flash","zoom","whip","blur","dip","spin") and j["cost"]>=.12}
     found=allowed.get(reply["index"])
     return dict(found,model_reason=reply["reason"].strip()) if found else None
+
+
+def editorial_review(frames, fps, watch_result, plan):
+    """Bounded tie-breaker using the decoded master, never an estimate of audience preference.
+
+    The cuts are relative to the locked music window. Ignore the intentional brand fade,
+    avoid counting cut jumps as subject movement and normalize by this edit's own range.
+    """
+    if not isinstance(plan,dict) or not plan.get('treatment') or len(frames)<8 or fps<=0:
+        return None
+    cuts=plan.get('cuts') or []
+    if len(cuts)<2 or len(cuts)>2000:return None
+    ticks=np.rint(np.asarray(cuts,dtype=np.float64)*fps)
+    if (not np.all(np.isfinite(ticks)) or ticks[0]!=0 or ticks[-1]>=len(frames) or
+            np.any(np.diff(ticks)<1)):return None
+    ticks=ticks.astype(int)
+    end=len(frames)-round(fps*float(plan.get('brand_hold_s') or 0))
+    if end<8 or end>len(frames):return None
+    gray=frames[:end]
+    # At most 15 frames/sec for detail. Keep native frame pairs for motion.
+    step=max(1,int(round(fps/15)))
+    grid=np.arange(1,end,step)
+    grid=grid[~np.isin(grid,np.r_[ticks-1,ticks,ticks+1])]
+    if len(grid)<5:return None
+    detail=np.empty(len(grid))
+    motion=np.empty(len(grid))
+    visible=np.empty(len(grid),bool)
+    for start in range(0,len(grid),120):
+        sl=slice(start,start+120)
+        pos=grid[sl]
+        x=gray[pos].astype(np.int16)
+        detail[sl]=np.abs(np.diff(x,axis=2)).mean(axis=(1,2))
+        motion[sl]=np.abs(x-gray[pos-1]).mean(axis=(1,2))
+        visible[sl]=(np.mean((x>12)&(x<245),axis=(1,2))>.18)&(np.std(x,axis=(1,2))>9)
+    first=(grid<min(round(fps*.82),end//3))
+    if not first.any():return None
+    opening=float(np.mean(visible[first]))*min(1.,float(np.median(detail[first]))/(np.median(detail)+.1))
+    arc=plan.get('creative') or {}
+    target=arc.get('arc')
+    sim=None
+    measured=np.array([np.median(group) for group in np.array_split(motion,4)])
+    if target and len(target)==4 and np.ptp(measured)>.25 and np.ptp(target)>.05:
+        x=(measured-measured.min())/np.ptp(measured)
+        y=(np.asarray(target)-min(target))/np.ptp(target)
+        sim=float(1-np.mean(np.abs(x-y)))
+    accents=[j['accent'] for j in watch_result['joins'] if j['time_s']*fps<end]
+    accents=float(np.mean(accents)) if accents else None
+    # Compare center-frame structure, not the file name. Repeating a camera
+    # angle is fine when its action or composition has genuinely changed.
+    keys=[]
+    for a,b in zip(ticks,np.r_[ticks[1:],len(frames)]):
+        if a>=end:break
+        sample=gray[(a+min(b,end))//2]
+        keys.append(sample[::2,::2].astype(np.int16))
+    similar=sum(np.mean(np.abs(x-y))<2.8 for x,y in zip(keys,keys[1:]))
+    duplicates=similar/max(1,len(keys)-1)
+    # This cannot override defects, chronology, audio, or the identity gate.
+    # Limit influence within the pre-existing technical comparison window.
+    penalty=.013*(1-opening)+.011*duplicates
+    if sim is not None:penalty+=.009*(1-sim)
+    if accents is not None:penalty+=.009*(1-accents)
+    return dict(visible_opening=round(float(opening),3),
+                quarter_motion=[round(float(m),3) for m in measured],
+                arc_fit=round(sim,3) if sim is not None else None,
+                cut_onset_strength=round(accents,3) if accents is not None else None,
+                similar_neighbours=int(similar),scored_seconds=round(end/fps,3),
+                penalty=round(float(np.clip(penalty,0,.042)),5))

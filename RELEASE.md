@@ -1,3 +1,17 @@
+# EditorAI 10.0.2-dev, Windows Director preview
+
+Download the complete tag ZIP and follow [Start here](START_HERE.md). The launch command is **start_v10.bat**. This preview keeps bootstrap 3 and data schema 1. It leaves the managed version selection unchanged.
+
+The release improves song-section selection, recording metadata, campaign shot order, closing-title placement, remix settings, and chat-specific ratings. It fixes a portrait framing change after a rejected tracking attempt. An optional metadata lookup uses public replay timing for an unambiguous named recording. Source availability and replay data depend on the provider. Windows GPU and live owner Telegram delivery still require a test on the target machine.
+
+# EditorAI 10.0.1-dev, Windows Director preview
+
+Use the [Windows pilot instructions](START_HERE.md) and start_v10.bat. This is a separate preview. It keeps data schema 1 and bootstrap 3. It does not replace the managed build or change its pinned selection.
+
+Added verified starter music, subject folders, campaign titles, mood-aware auditioning, camera and transition treatments, receipt-bound ratings, queue controls and file-level mismatch diagnostics. Optional face models use the OpenCV Zoo installer. Current testing uses CPU renders and simulated Telegram responses. Windows GPU and live owner delivery still need confirmation.
+
+The rest of this file covers previous launcher versions.
+
 # EditorAI 10.0-dev review release
 
 ## 10.0 Windows startup and status window

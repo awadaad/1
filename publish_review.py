@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent
 REPO = 'awadaad/lplplwok'
 URL = 'https://github.com/' + REPO + '.git'
 FILES = set("""
-.gitattributes studio/social_sources.py studio/edit_styles.py studio/fx_engine.py studio/sound_design.py studio/telegram_ux.py tests/test_telegram_ux.py
+.gitattributes START_HERE.md install_face_tools.bat studio/campaign.py studio/music_research.py studio/social_sources.py studio/edit_styles.py studio/fx_engine.py studio/sound_design.py studio/telegram_ux.py tests/test_telegram_ux.py
 tests/test_social_sources.py tests/test_edit_styles.py tests/test_fx_engine.py tests/test_sound_design.py tests/test_infra_fixes.py tests/test_integration_e2e.py
 CRITIC_COLOR_SHOTS.md FACTUAL_RENDER_PICTURE.md tests/test_critic_color_shots.py tests/test_factual_render_picture.py
 PERMISSIONED_REFERENCE_EVIDENCE.md tests/test_grounded_anchor_repair.py

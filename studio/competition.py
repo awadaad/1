@@ -226,6 +226,11 @@ def inspect_render(result):
                 freeze_duration=round(sum(critic.freeze_lengths(qc).values()),2),
                 story_lost=anchor_losses+chronology_warning,
                 lufs=qc.get('lufs'), true_peak=qc.get('tp'))
+    if result.get("creative_plan"):
+        try:
+            measured["editorial"]=critic.editorial_review(frames,fps,measured["watch"],result["creative_plan"])
+        except (ValueError,TypeError,ArithmeticError,KeyError,IndexError):
+            measured["editorial"]=None
     if required_story is not None:
         explicit_order=required_story["chronology_requested"]
         # The separate explicit chronology tier avoids rewarding verified
@@ -259,6 +264,10 @@ def required_soundtrack_issue(metrics):
     if isinstance(loudness, (int, float)) and not isinstance(loudness, bool) and loudness < SOUNDTRACK_MIN_LUFS:
         return f"selected soundtrack is too quiet ({loudness:.1f} LUFS)"
     return None
+
+
+def review_cost(metrics):
+    return round(metrics['watch']['mean_cost']+min(.042,max(0.,(metrics.get("editorial") or {}).get("penalty",0.))),6)
 
 
 def rank(m):
@@ -790,6 +799,8 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
     requirement=director.story_brief_requirements(brief["instructions"])
     enabled = opts.get("ai", True) and os.getenv("EDITOR_AI") != "off"
     configured=os.getenv('EDITOR_CANDIDATES')
+    if configured is None:
+        configured={"quick":"1","masterpiece":"4"}.get(opts.get("quality"))
     count=int(configured) if configured is not None else BASELINE_CANDIDATES
     if not 1 <= count <= 4:
         raise ValueError('EDITOR_CANDIDATES must be 1 through 4')
@@ -835,7 +846,7 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
                 extensions.append(dict(candidate=i+1,**continuation))
                 if progress:progress(f"Testing one more candidate: {continuation['kind']} (limit {limit})",stage=True)
             attempted_count=i+1
-            settings = dict(opts, preview=False, _anticipate=bool(i%2), _design_variant=(i>0 or count==1))
+            settings = dict(opts, preview=False, _treatment_index=i, _anticipate=bool(i%2), _design_variant=(i>0 or count==1))
             if memo is not None:
                 settings['_analysis_memo']=memo
             proposal = dict(source='original planner', pace=opts.get('pace','auto'))
@@ -963,8 +974,8 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
                 if failed_id is not None:
                     failed_automatic[i]=failed_id
             result["creative_evidence"] = creative_status.update(result,proposal=proposal)
-            score = (int(result['degraded']),)+rank(metrics)+(metrics['watch']['mean_cost'],)
-            record = dict(excerpt=result['excerpt'],degraded=result['degraded'],seed=seed+i, proposal=proposal, metrics=metrics, rank=score,
+            score = (int(result['degraded']),)+rank(metrics)+(review_cost(metrics),)
+            record = dict(excerpt=result['excerpt'],creative_plan=result.get('creative_plan'),degraded=result['degraded'],seed=seed+i, proposal=proposal, metrics=metrics, rank=score,
                           timeline=result['timeline'], source_review=result.get('source_review', []),
                           story=result.get('story'), story_alignment=result.get('story_alignment'), chronology=result.get('chronology'),
                           creative_evidence=result['creative_evidence'],comparison_sequence_evidence=result.get('_sequence_review'),
@@ -1052,7 +1063,7 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
                 path,checked=(best["_revise"](index,prior=tuple(accepted_indices)) if accepted_indices
                               else best["_revise"](index))
                 revised=[dict(p) for p in best["timeline"]]
-                revised[index].update(tin=None,tr_in=None)
+                revised[index].update(tin=None,tr_in=None,transition_in="cut")
                 revised[index-1].update(tout=None)
                 revised_result=dict(best,path=path,qc=checked,timeline=revised,sheet=None,_motion_sheet=None,
                     _source_audio_proof=checked.get("source_audio_proof"),
@@ -1079,7 +1090,7 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
                     best['transitions'][weak['kind']]-=1
                 info.setdefault("original_timeline",info["timeline"])
                 info.setdefault("original_rank",info["rank"])
-                info.update(metrics=new,timeline=revised,rank=(0,)+rank(new)+(new["watch"]["mean_cost"],),
+                info.update(metrics=new,timeline=revised,rank=(0,)+rank(new)+(review_cost(new),),
                             chronology=revised_result.get("chronology"), story_alignment=revised_result.get("story_alignment"))
                 best["creative_evidence"]=creative_status.update(best)
                 info["creative_evidence"]=best["creative_evidence"]
@@ -1091,7 +1102,7 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
                 db.execute("UPDATE trials SET report=? WHERE job=? AND trial=?",(json.dumps(info,default=float),job,winner))
             # Try another measured weak join, retaining cumulative accepted work.
             choices=[j for j in old["watch"]["joins"] if j["index"] not in attempted and
-                     j.get("kind") in ("flash","zoom","whip","blur","dip","spin") and j["cost"]>.22]
+                     j.get("kind") in ("flash","zoom","whip","blur","dip","spin","zoom_through","flow_dissolve","dissolve") and j["cost"]>.22]
             weak=anchor_transition_repair(best,old,attempted) or max(choices,key=lambda j:j["cost"],default=None)
         if best['degraded'] and progress:
             progress(f"Degraded result: {old['soundtrack_quality_issue']}.")
@@ -1142,6 +1153,9 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
                     candidate_policy=dict(mode="adaptive objective rescue" if adaptive else "explicit fixed count",
                         baseline=baseline,limit=limit,attempted=attempted_count,completed=len(report),
                         extensions=extensions,stop_reason=policy_stop)))
+        best["competition"]["treatments"]=[dict(trial=k+1,approach=(r.get("creative_plan") or {}).get("approach"),
+            treatment=(r.get("creative_plan") or {}).get("treatment"),review=r["metrics"].get("editorial"))
+            for k,r in sorted(report.items()) if r.get("creative_plan")]
         if "preview_delivery" in info:
             best["competition"]["preview_delivery"] = info["preview_delivery"]
         best["competition"]["visual_review_evidence"] = ("not_applicable" if len(report)<2 else

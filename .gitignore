@@ -13,6 +13,11 @@ results/
 !.env.example
 *.sqlite3
 *.onnx
+/Tracks/
+/Vision/
+/music-library/
+/song-references/
+/social-catalog.json
 *.pth
 
 # Local metadata import examples; never distribute user catalogs.

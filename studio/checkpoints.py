@@ -11,7 +11,8 @@ STAGES=frozenset(("sources","rendered","delivered",*(f"candidate_{i}" for i in r
 RESULT_FIELDS=frozenset(("ai","ai_notes","competition","degraded","creative_evidence","duration","effects","excerpt","extra",
     "footage","h","hashtags","identity","language","mode","moments","music","pace","palette","path",
     "preview","qc","research","review","sheet","shots","sound","style_name","title","transitions",
-    "videos_used","viewers","w","story","story_alignment","chronology","source_review","effect_plan"))
+    "videos_used","viewers","w","creative_plan","blueprint","style_decision","director_critique",
+    "restraint_report","creative_category","taste_subject","subject_context","creative_direction","story","story_alignment","chronology","source_review","effect_plan"))
 
 
 def valid_id(value):
