@@ -210,6 +210,21 @@ def moment_bias(features, intent, role):
         return .7 * motion * (features["peak"] if role == "payoff" else .45)
     if intent == "smooth":
         return .45 * detail / (1 + abs(features["rise"]) + abs(features["fall"]))
+    if intent in ("velocity_flow",):
+        return (.80 if role == "payoff" else .42) * (.60 * motion + .40 * detail)
+    if intent in ("dark_aura",):
+        return (.85 if role in ("reaction", "payoff") else .32) * (.55 * face + .30 * detail + .15 * still)
+    if intent in ("hard_phonk", "phonk"):
+        return (.85 if role == "payoff" else .50) * motion * max(.45, features.get("peak", .0))
+    if intent in ("cinematic_emotional",):
+        return .65 * still * (.45 * detail + .55 * face)
+    if intent in ("sports_hype", "sports"):
+        surge = max(0., features.get("surge", 0.))
+        return (.90 if role == "payoff" else .40) * (.50 * motion * max(.4, features.get("peak", 0.)) + .35 * surge + .15 * detail)
+    if intent in ("automotive_ramp", "car"):
+        return (.75 if role in ("payoff", "breathe") else .45) * (.55 * detail + .45 * motion)
+    if intent in ("kinetic_minimal", "minimal"):
+        return .55 * detail * (.60 * still + .40 * face)
     return 0.
 
 
@@ -400,3 +415,202 @@ def payoffs(energy, threshold, drop):
         if all(abs(i-j)>=3 for j in chosen):
             chosen.append(i)
     return sorted(chosen)
+
+
+def parse_style_cues(text):
+    """Extend parse_brief with modern viral archetype cues while keeping parse_brief intact."""
+    import re
+    from .edit_styles import resolve_archetype_name
+    subject, options = parse_brief(text)
+    raw = re.split(r"(?i)(?<!\S)song\s*:", str(text or ""), maxsplit=1)[0]
+    neg_re = r"(?i)\b(?:no|without|not|avoid|skip|never|zonder)\s+(?:a\s+|an\s+|any\s+)?"
+    keywords = (
+        "velocity_flow", "dark_aura", "hard_phonk", "cinematic_emotional",
+        "sports_hype", "automotive_ramp", "kinetic_minimal",
+        "phonk", "sports", "football", "basketball", "mma",
+        "automotive", "car", "minimal", "luxury", "drift",
+    )
+    excluded = set(options.get("excluded_presets") or ())
+    for kw in keywords:
+        if re.search(rf"{neg_re}{re.escape(kw)}\b", raw):
+            resolved = resolve_archetype_name(kw)
+            if resolved:
+                excluded.add(resolved)
+    if excluded:
+        options["excluded_presets"] = sorted(excluded)
+    stripped = re.sub(rf"{neg_re}[\w-]+(?:\s+[\w-]+)?", " ", raw)
+    for kw in keywords:
+        if re.search(rf"(?i)\b{re.escape(kw)}\b", stripped):
+            resolved = resolve_archetype_name(kw)
+            if resolved and resolved not in excluded:
+                options.setdefault("blueprint_hint", resolved)
+                break
+    return subject, options
+
+
+def build_drop_cascade(cuts, strengths, drop_t, period, blueprint=None, duration=None, fps=60, events=()):
+    """Insert tight 1/2-beat or 1/4-beat micro-cuts right after drop_t for high-energy styles.
+
+    Snaps micro-cuts to real audio attacks when nearby, enforces minimum
+    readable frame durations, and leaves cuts before drop_t untouched.
+    """
+    cuts = [float(c) for c in cuts]
+    strengths = [float(g) for g in strengths]
+    if len(cuts) < 3 or len(strengths) != len(cuts) - 1 or not period or period <= 0 or fps <= 0:
+        return cuts, strengths
+    if drop_t is None or not np.isfinite(drop_t) or drop_t <= cuts[0] or drop_t >= cuts[-1]:
+        return cuts, strengths
+
+    bs = (blueprint or {}).get("beat_structure") or {}
+    cascade_beats = int(bs.get("cascade_beats", 4))
+    subdiv = bs.get("cascade_subdivision", 0.5)
+    if cascade_beats <= 0 or not subdiv or subdiv <= 0:
+        return cuts, strengths
+
+    step = float(period) * float(subdiv)
+    min_gap = max(4.0 / fps, 0.11)
+    if step < min_gap:
+        step = max(min_gap, float(period) * 0.5)
+    if step < min_gap:
+        return cuts, strengths
+
+    total_end = float(duration) if duration is not None and np.isfinite(duration) else cuts[-1]
+    window_end = min(total_end - min_gap, cuts[-1] - min_gap, float(drop_t) + cascade_beats * float(period))
+    if window_end <= drop_t + min_gap:
+        return cuts, strengths
+
+    # Build grid of candidate micro-cut timestamps after drop_t
+    snap_rad = min(0.055, 0.35 * step)
+    valid_events = [(float(t), float(g)) for t, g in (events or ()) if np.isfinite(t) and np.isfinite(g)]
+    targets = []
+    t = float(drop_t) + step
+    while t <= window_end + 1e-6:
+        cand = t
+        strength = 0.72
+        nearby = [(g - 0.4 * abs(et - t) / max(1e-6, snap_rad), et, g)
+                  for et, g in valid_events if abs(et - t) <= snap_rad]
+        if nearby:
+            _, et, g = max(nearby)
+            cand = et
+            strength = max(strength, min(1.0, g))
+        snapped = round(cand * fps) / fps
+        if drop_t + min_gap <= snapped <= window_end:
+            targets.append((snapped, strength))
+        t += step
+
+    if not targets:
+        return cuts, strengths
+
+    # Merge new micro-cuts into existing cuts without violating min_gap
+    merged = list(zip(cuts[:-1], strengths))
+    existing_times = list(cuts)
+    for snapped, g in targets:
+        if any(abs(snapped - ct) < min_gap for ct in existing_times):
+            continue
+        merged.append((snapped, g))
+        existing_times.append(snapped)
+
+    merged.sort(key=lambda pair: pair[0])
+    new_cuts = [pair[0] for pair in merged] + [cuts[-1]]
+    new_strengths = [pair[1] for pair in merged]
+    return new_cuts, new_strengths
+
+
+def apply_contrast_holds(cuts, strengths, period, drop_t=None, blueprint=None,
+                         sections=(), phrases=(), protected=0., fps=60):
+    """Shape rhythmic contrast: anticipation hold before drop, protected cascade, breathe hold after.
+
+    Never erases drop_t, phrases, section boundaries, or post-drop cascade micro-cuts.
+    """
+    cuts = [float(c) for c in cuts]
+    strengths = [float(g) for g in strengths]
+    before = rhythm_report(cuts, fps)
+    audit = dict(before=before, after=before, holds=[], anticipation_hold=None, breathe_hold=None)
+    if len(cuts) < 6 or len(strengths) != len(cuts) - 1 or not period or period <= 0 or fps <= 0:
+        return cuts, strengths, audit
+
+    bs = (blueprint or {}).get("beat_structure") or {}
+    cascade_beats = int(bs.get("cascade_beats", 4))
+    antic_beats = float(bs.get("anticipation_hold_beats", 1.5))
+    want_breathe = bool(bs.get("breathe_after_cascade", True))
+
+    tol = max(1.0 / fps, 0.10 * period)
+    sec_edges = [float(t) for a, b, _ in (sections or ()) for t in (a, b)]
+    protected_times = set(sec_edges + [float(x) for x in (phrases or ()) if x is not None])
+    if drop_t is not None and np.isfinite(drop_t):
+        protected_times.add(float(drop_t))
+
+    cascade_lo = float(drop_t) if (drop_t is not None and np.isfinite(drop_t) and cascade_beats > 0) else -1.0
+    cascade_hi = (cascade_lo + cascade_beats * period) if cascade_lo >= 0 else -1.0
+
+    def is_protected(idx):
+        t = cuts[idx]
+        if idx <= 0 or idx >= len(cuts) - 1 or t <= protected + tol:
+            return True
+        if any(abs(t - pt) <= tol for pt in protected_times):
+            return True
+        if cascade_lo >= 0 and cascade_lo - tol <= t <= cascade_hi + tol:
+            return True
+        return False
+
+    removed = set()
+
+    # 1. Pre-drop anticipation hold: merge two short beats immediately before drop_t
+    if drop_t is not None and np.isfinite(drop_t) and antic_beats >= 1.25:
+        drop_idx = min(range(1, len(cuts) - 1), key=lambda i: abs(cuts[i] - drop_t))
+        if abs(cuts[drop_idx] - drop_t) <= max(0.15, 0.4 * period) and drop_idx >= 2:
+            cand = drop_idx - 1
+            if not is_protected(cand):
+                merged_dur = cuts[drop_idx] - cuts[cand - 1]
+                if merged_dur <= max(1.85, (antic_beats + 0.75) * period) and strengths[cand] < 0.85:
+                    removed.add(cand)
+                    audit["anticipation_hold"] = dict(
+                        removed_cut_s=round(cuts[cand], 4),
+                        start_s=round(cuts[cand - 1], 4),
+                        end_s=round(cuts[drop_idx], 4),
+                    )
+                    audit["holds"].append(dict(
+                        removed_cut_s=round(cuts[cand], 4),
+                        start_s=round(cuts[cand - 1], 4),
+                        end_s=round(cuts[drop_idx], 4),
+                        reason="pre-drop anticipation hold",
+                    ))
+
+    # 2. Post-cascade breathe hold: create one deliberate long contrast hold right after cascade ends
+    if want_breathe and cascade_hi > 0:
+        post_candidates = [
+            i for i in range(2, len(cuts) - 2)
+            if cuts[i] > cascade_hi + tol and i not in removed and not is_protected(i)
+            and (cuts[i + 1] - cuts[i - 1]) <= max(1.9, 3.2 * period)
+            and strengths[i] < 0.85
+        ]
+        if post_candidates:
+            pick = min(post_candidates, key=lambda i: (cuts[i] - cascade_hi, strengths[i]))
+            removed.add(pick)
+            audit["breathe_hold"] = dict(
+                removed_cut_s=round(cuts[pick], 4),
+                start_s=round(cuts[pick - 1], 4),
+                end_s=round(cuts[pick + 1], 4),
+            )
+            audit["holds"].append(dict(
+                removed_cut_s=round(cuts[pick], 4),
+                start_s=round(cuts[pick - 1], 4),
+                end_s=round(cuts[pick + 1], 4),
+                reason="post-cascade breathe hold",
+            ))
+
+    if removed:
+        cuts = [t for i, t in enumerate(cuts) if i not in removed]
+        strengths = [g for i, g in enumerate(strengths) if i not in removed]
+
+    # 3. Run general uniform-run contrast shaping, protecting cascade timestamps too
+    extra_phrases = list(phrases or ())
+    if cascade_lo >= 0:
+        extra_phrases.extend(t for t in cuts if cascade_lo - tol <= t <= cascade_hi + tol)
+    cuts, strengths, sr_audit = shape_rhythm(
+        cuts, strengths, period, sections=sections, phrases=extra_phrases,
+        drop=drop_t, protected=protected, fps=fps,
+    )
+    audit["holds"].extend(sr_audit.get("holds") or ())
+    audit["after"] = rhythm_report(cuts, fps)
+    return cuts, strengths, audit

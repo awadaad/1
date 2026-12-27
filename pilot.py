@@ -11,6 +11,7 @@ if __name__ == '__main__':
     sys.path.insert(0, str(HERE))
 
 import updater as u
+import windows_prerequisites as prereq
 from publish_review import FILES
 
 
@@ -73,6 +74,11 @@ class PilotControl(u.Control):
                       '\nTo change builds, send /stopbot and start the desired launcher.')
 
 
+def startup_diagnostics(data, *, out=None, **kwargs):
+    """Print actionable startup checks (Python, FFmpeg/NVENC, JS runtime, Ollama, GPU VRAM, music-library)."""
+    return prereq.print_startup_diagnostics(data_dir=data, out=out or u.announce, **kwargs)
+
+
 def run(home, folder, data, check_only=False):
     u.check(sys.version_info[:2] == (3, 12) and struct.calcsize('P') == 8,
             'Use 64-bit Python 3.12.')
@@ -82,6 +88,7 @@ def run(home, folder, data, check_only=False):
     with u.locked(root):
         with u.locked(u.safe(root / 'engine-guard')):
             u.require_windows_media_tools()
+            startup_diagnostics(data)
             schema = u.safe(data / 'editor-schema.txt')
             u.check(not schema.exists() or schema.read_text().strip() == '1', 'Unsupported data schema')
             snapshot = Snapshot(folder)
@@ -100,10 +107,14 @@ def run(home, folder, data, check_only=False):
 
 if __name__ == '__main__':
     try:
-        u.check(sys.argv[1:] in ([], ['--check']), 'Only --check is supported.')
+        u.check(sys.argv[1:] in ([], ['--check'], ['--diagnostics']),
+                'Only --check and --diagnostics are supported.')
         home = Path(os.getenv('LOCALAPPDATA') or Path.home()).resolve()
         data = Path(os.getenv('EDITOR_DATA') or home / 'EditorAI').resolve()
-        sys.exit(run(home, HERE, data, bool(sys.argv[1:])))
+        if sys.argv[1:] == ['--diagnostics']:
+            diag = startup_diagnostics(data, out=print)
+            sys.exit(0 if (diag['python']['ok'] and diag['ffmpeg']['ok']) else 1)
+        sys.exit(run(home, HERE, data, sys.argv[1:] == ['--check']))
     except u.Failure as err:
         print(err)
     except OSError as err:

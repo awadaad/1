@@ -9,14 +9,20 @@ import re
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 MAX_QUERY_CALLS=32
 MAX_PRESCREENS=40
 MAX_SOURCE_ATTEMPTS=24
 MAX_ROUNDS=8  # Safety ceilings, never a claim of adequate creative options.
 SOFT_DEADLINE_S=900  # Stop launching new work; in-flight native calls have their own timeouts.
+PLATFORMS=('youtube','tiktok','instagram')
 ID_RE=re.compile(r'^[A-Za-z0-9_-]{11}$')
+TIKTOK_ID_RE=re.compile(r'^(?:(?:tt|tiktok):)?[0-9]{8,30}$')
+INSTAGRAM_ID_RE=re.compile(r'^(?:(?:ig|instagram):)?[A-Za-z0-9_-]{6,40}$')
+MULTIPLATFORM_ID_RE=re.compile(r'^(?:(?:yt|youtube):[A-Za-z0-9_-]{11}|(?:tt|tiktok):[0-9]{8,30}|(?:ig|instagram):[A-Za-z0-9_-]{6,40}|[A-Za-z0-9_-]{11}|[0-9]{10,30})$')
 HEX_RE=re.compile(r'^[0-9a-f]{64}$')
+_PLATFORM_ALIASES={'yt':'youtube','youtube':'youtube','tt':'tiktok','tiktok':'tiktok','ig':'instagram','insta':'instagram','instagram':'instagram'}
 
 PURPOSES={
  'rap':(('performance','live performance'),('studio','studio session'),('portrait','interview'),
@@ -91,9 +97,82 @@ def person_name_only(name,brief):
     return not scene_purposes(positive) and all(t in GENERIC_REQUEST or t.isdigit() or re.fullmatch(r'\d+(?:s|sec|k)',t) for t in residual)
 
 
-def query_plan(name,category,brief='',aliases=()):
+def normalize_platform(platform):
+    key=str(platform or '').strip().casefold()
+    if key in _PLATFORM_ALIASES:return _PLATFORM_ALIASES[key]
+    raise ValueError(f'Unsupported platform: {platform!r}')
+
+
+def candidate_platform(vid,platform=None,url=None):
+    """Determine canonical platform ('youtube', 'tiktok', or 'instagram') from hints."""
+    if platform:
+        key=str(platform).strip().casefold()
+        if key in _PLATFORM_ALIASES:return _PLATFORM_ALIASES[key]
+    if isinstance(vid,str):
+        low=vid.casefold()
+        if low.startswith(('tiktok:','tt:')):return 'tiktok'
+        if low.startswith(('instagram:','ig:')):return 'instagram'
+        if low.startswith(('youtube:','yt:')):return 'youtube'
+    if isinstance(url,str) and url:
+        host=(urlsplit(url).hostname or '').casefold()
+        if host in ('www.tiktok.com','tiktok.com','m.tiktok.com'):return 'tiktok'
+        if host in ('www.instagram.com','instagram.com'):return 'instagram'
+        if host in ('www.youtube.com','youtube.com','m.youtube.com','youtu.be'):return 'youtube'
+    if isinstance(vid,str) and re.fullmatch(r'[0-9]{10,30}',vid):return 'tiktok'
+    return 'youtube'
+
+
+def is_valid_candidate_id(vid,platform=None):
+    """Validate YouTube, TikTok, or Instagram candidate IDs."""
+    if not isinstance(vid,str) or not vid:return False
+    if platform is None:
+        return bool(MULTIPLATFORM_ID_RE.fullmatch(vid))
+    plat=normalize_platform(platform)
+    if plat=='youtube':
+        raw=vid.split(':',1)[1] if vid.casefold().startswith(('yt:','youtube:')) else vid
+        return bool(ID_RE.fullmatch(raw))
+    if plat=='tiktok':
+        return bool(TIKTOK_ID_RE.fullmatch(vid))
+    return bool(INSTAGRAM_ID_RE.fullmatch(vid))
+
+
+def canonical_candidate_url(vid,platform=None,url=None):
+    """Build a canonical HTTPS URL for a YouTube, TikTok, or Instagram candidate ID."""
+    if not isinstance(vid,str) or not vid:
+        raise ValueError('Invalid candidate ID')
+    plat=candidate_platform(vid,platform=platform,url=url)
+    if not is_valid_candidate_id(vid,plat):
+        raise ValueError(f'Invalid {plat} candidate ID: {vid!r}')
+    raw=vid.split(':',1)[1] if ':' in vid else vid
+    if plat=='youtube':
+        if isinstance(url,str) and '/shorts/' in url.casefold():
+            return f'https://www.youtube.com/shorts/{raw}'
+        return f'https://www.youtube.com/watch?v={raw}'
+    if plat=='tiktok':
+        if isinstance(url,str) and url:
+            parts=urlsplit(url)
+            if parts.scheme=='https' and parts.hostname in ('www.tiktok.com','tiktok.com','m.tiktok.com'):
+                m=re.search(r'^/(@[A-Za-z0-9_.]{1,40})/video/([0-9]{8,30})',parts.path)
+                if m and m.group(2)==raw:
+                    return f'https://www.tiktok.com/{m.group(1)}/video/{raw}'
+        return f'https://www.tiktok.com/video/{raw}'
+    if isinstance(url,str) and url:
+        parts=urlsplit(url)
+        if parts.scheme=='https' and parts.hostname in ('www.instagram.com','instagram.com'):
+            m=re.search(r'^/(reel|p)/([A-Za-z0-9_-]{6,40})',parts.path)
+            if m and m.group(2)==raw:
+                return f'https://www.instagram.com/{m.group(1)}/{raw}/'
+    return f'https://www.instagram.com/reel/{raw}/'
+
+
+def query_plan(name,category,brief='',aliases=(),*,platforms=None,style_hint=None):
     """Distinct scene-purpose lanes; only source-provided alias labels.
-    No invented identity, occupation or 'official' claim."""
+    No invented identity, occupation or 'official' claim.
+
+    When ``platforms`` is omitted (default), returns the standard YouTube-only
+    scene-purpose plan. Pass ``platforms=('tiktok','instagram','youtube')`` to
+    generate a multi-platform query plan.
+    """
     subject=' '.join(str(name or '').split())[:100]
     if not subject:return []
     ordered=[subject]
@@ -108,18 +187,48 @@ def query_plan(name,category,brief='',aliases=()):
                   action='action highlights',reaction='reaction moments',detail='visual details',context='behind the scenes',archive='documentary')
     roles += [(p,defaults[p]) for p in requested if p not in {r[0] for r in roles}]
     roles.sort(key=lambda r:(0 if r[0] in requested else 1,requested.index(r[0]) if r[0] in requested else 0))
-    result=[dict(purpose='identity',query=subject,allow_shorts=False,n_res=12)]
+    yt_rows=[dict(purpose='identity',query=subject,allow_shorts=False,n_res=12)]
     # For exact canonical/native source labels, preserve their own separate lane.
-    result += [dict(purpose='identity_alias',query=a,allow_shorts=False,n_res=12) for a in ordered[1:]]
-    result += [dict(purpose=purpose,query=f'{subject} {suffix}',allow_shorts=False,n_res=12) for purpose,suffix in roles]
+    yt_rows += [dict(purpose='identity_alias',query=a,allow_shorts=False,n_res=12) for a in ordered[1:]]
+    yt_rows += [dict(purpose=purpose,query=f'{subject} {suffix}',allow_shorts=False,n_res=12) for purpose,suffix in roles]
+    if platforms is None:
+        return unique_queries(yt_rows)
+
+    norm_plats=[]
+    for p in platforms:
+        np_name=normalize_platform(p)
+        if np_name not in norm_plats:norm_plats.append(np_name)
+    result=[]
+    if 'youtube' in norm_plats:
+        result += [dict(r,platform='youtube',kind='search') for r in yt_rows]
+    social_plats=[p for p in norm_plats if p in ('tiktok','instagram')]
+    if social_plats:
+        from studio.social_sources import build_social_queries
+        social=build_social_queries(subject,category,brief,style_hint=style_hint)
+        for p in social_plats:
+            for q in social.get(p,()):
+                result.append(dict(
+                    platform=p,
+                    kind=q.get('kind','tag'),
+                    purpose=q.get('purpose','raw'),
+                    role=q.get('role','social'),
+                    query=q['query'],
+                    allow_shorts=True,
+                    n_res=12,
+                ))
     return unique_queries(result)
+
+
+def multiplatform_query_plan(name,category,brief='',aliases=(),platforms=('tiktok','instagram','youtube'),style_hint=None):
+    """Convenience wrapper returning a multi-platform acquisition query plan."""
+    return query_plan(name,category,brief,aliases=aliases,platforms=platforms,style_hint=style_hint)
 
 
 def unique_queries(rows):
     out=[];seen=set()
     for r in rows:
-        key=(normalized(r.get('query')),bool(r.get('allow_shorts')))
-        if key[0] and key not in seen:
+        key=(r.get('platform') or 'youtube',r.get('kind') or '',normalized(r.get('query')),bool(r.get('allow_shorts')))
+        if key[2] and key not in seen:
             seen.add(key);out.append(r)
     return out
 

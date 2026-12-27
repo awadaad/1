@@ -5,30 +5,42 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
+import tempfile
+import time
 import random
 
 import numpy as np
 
+from .sections import classify_song_vibe
+
 GENRES=('phonk','trap','electronic','techno','hip hop','orchestral','cinematic','ambient','piano','synthwave','rock','drum and bass')
+
+STARTER_FALLBACK_SOURCE = "generated starter beat"
+STARTER_FALLBACK_LABEL = "generated starter beat — add MP3s to music-library for your own songs"
+TRENDING_AUDIO_SOURCE = "trending edit research"
 
 
 def direction(brief, motion, reference_bpm, trends):
     text=brief.lower()
-    soft=re.search(r'\b(?:calm|slow|smooth|sad|emotional|luxury|melanchol\w*|relax\w*|gentle)\b',text)
+    soft=re.search(r'\b(?:calm|slow|smooth|sad|emotional|tribute|luxury|melanchol\w*|relax\w*|gentle)\b',text)
     hard=re.search(r'\b(?:insane|fast|aggress\w*|hardest|hard edit|velocity|phonk|explosive|hype)\b',text)
     target=.18 if soft else .94 if hard else .28+.46*motion
     genres=[g for g in GENRES if re.search(r'\b'+re.escape(g)+r'\b', text)]
     if not genres:
         if soft:
             genres=['piano','ambient']
-        elif re.search(r'\b(?:football|sports?|fight|boxing|action)\b',text):
+        elif re.search(r'\b(?:football|soccer|basketball|nba|ufc|mma|sports?|fight|boxing|combat|action|gym|workout)\b',text):
             genres=['phonk','trap']
             target=max(.8,target)
-        elif re.search(r'\b(?:cars?|bmw|race|racing|auto|lamborghini)\b',text):
+        elif re.search(r'\b(?:cars?|bmw|porsche|ferrari|mercedes|drift|race|racing|auto|automotive|lamborghini|supercar)\b',text):
             genres=['synthwave','techno']
-        elif re.search(r'\b(?:rap|rapper|drill)\b',text):
+        elif re.search(r'\b(?:rap|rapper|drill|hip[\s-]?hop)\b',text):
             genres=['hip hop','trap']
+        elif re.search(r'\b(?:aura|dark|villain|sigma|batman|noir|moody)\b',text):
+            genres=['synthwave','trap']
         else:
             genres=['electronic','rock'] if target>.55 else ['cinematic','ambient']
     for row in trends[:6]:
@@ -333,3 +345,672 @@ def pick(cache,wd,brief,motion,ref_bpm,trends,seconds,avoid,online,prepare,fit,s
     progress(f"Auditioning {len(shortlist)} distinct authorized recordings ({checked} indexed files checked{cap_note}).")
     style=dict(style or {},target_energy=profile['energy'])
     return audition(shortlist,profile,trends,seconds,avoid,prepare,fit,style)
+
+
+def starter_fallback_available():
+    """Return True when procedural starter-beat generation is enabled and importable."""
+    flag = os.getenv("EDITOR_NO_STARTER_BEAT", "").strip().lower()
+    if flag in ("1", "true", "yes", "on"):
+        return False
+    try:
+        from . import score
+        return callable(getattr(score, "generate_starter_track", None))
+    except Exception:
+        return False
+
+
+def starter_style_for_brief(brief="", motion=0.5, style_hint=None, profile=None, category=None):
+    """Map person/category/brief + motion into the best procedural starter style."""
+    from . import score
+
+    if style_hint:
+        hint_key = str(style_hint).strip().lower().replace("-", "_")
+        if hint_key in score.STARTER_STYLES:
+            return hint_key
+
+    combined = " ".join(str(x or "") for x in (style_hint, category, brief)).casefold().replace("_", " ")
+
+    # Explicit style/mood cues with word boundaries
+    if re.search(r"\b(?:sad|emotional|tribute|cinematic|orchestral|piano|ambient|melanchol\w*|calm|slow|smooth|luxury)\b", combined):
+        return "cinematic_emotional"
+    if re.search(r"\b(?:phonk|hard\s+phonk|hard\s+edit|football|soccer|basketball|nba|ufc|mma|combat|boxing|fight|sports?|gym|workout|drift|aggressive|drill)\b", combined):
+        return "hard_phonk"
+    if re.search(r"\b(?:dark\s+aura|aura|dark|moody|villain|sigma|batman|noir|cars?|bmw|porsche|ferrari|mercedes|supercar|automotive|synthwave|techno)\b", combined):
+        return "dark_aura"
+    if re.search(r"\b(?:velocity|flow|hype|trap|rap|rapper|hip[\s-]?hop|electronic|fast|insane|club|minimal)\b", combined):
+        return "velocity_flow"
+
+    # Fall back to picker direction profile / motion energy
+    prof = profile if isinstance(profile, dict) else direction(str(brief or ""), float(motion or 0.5), None, [])
+    genres = set(prof.get("genres") or ())
+    energy = float(prof.get("energy", motion if motion is not None else 0.5))
+    if genres & {"piano", "ambient", "cinematic", "orchestral"} or energy <= 0.32:
+        return "cinematic_emotional"
+    if genres & {"phonk"} or energy >= 0.84:
+        return "hard_phonk"
+    if genres & {"synthwave", "techno"}:
+        return "dark_aura"
+    return "velocity_flow"
+
+
+_GENERIC_AUDIO_RE = re.compile(
+    r"^(?:"
+    r"original\s+(?:sound|audio|track|music)"
+    r"|son\s+original"
+    r"|sonido\s+original"
+    r"|som\s+original"
+    r"|suono\s+originale"
+    r"|originalton"
+    r"|оригинальный\s+звук"
+    r"|untitled(?:\s+audio)?"
+    r"|unknown(?:\s+(?:artist|track|song|audio))?"
+    r"|none|n/?a|null"
+    r")(?:\s*[-–—:|].*)?$",
+    re.IGNORECASE,
+)
+
+_CATEGORY_STYLE_KEYWORDS = {
+    "football": ("phonk", "trap", "brazilian", "funk", "hype", "drift", "drill", "metamorphosis", "aura"),
+    "sports": ("phonk", "trap", "hype", "drill", "rock", "electronic", "anthem"),
+    "combat": ("phonk", "drill", "rage", "metal", "hardstyle", "aggressive", "dark"),
+    "cars": ("phonk", "drift", "synthwave", "techno", "dark", "night", "outrun"),
+    "rap": ("trap", "drill", "hip hop", "rap", "dark", "aura", "808"),
+    "emotional": ("piano", "slowed", "reverb", "sad", "ambient", "cinematic", "interstellar", "orchestral"),
+    "cinema": ("cinematic", "orchestral", "piano", "ambient", "slowed", "dark", "synthwave"),
+    "luxury": ("smooth", "ambient", "house", "slowed", "cinematic", "dark"),
+}
+
+
+def _online_music_enabled():
+    flag = os.getenv("EDITOR_ONLINE_MUSIC", "1").strip().lower()
+    return flag not in ("0", "false", "no", "off")
+
+
+def _clean_song_title(raw):
+    if not isinstance(raw, str):
+        return ""
+    text = re.sub(r"\s+", " ", raw).strip(" \t\r\n-|•·")
+    # Strip trailing TikTok/IG generic boilerplate
+    text = re.sub(r"\s*\((?:official\s+)?(?:audio|music\s+video|lyric\s+video|visualizer)\)\s*$", "", text, flags=re.I)
+    return text.strip()
+
+
+def _is_generic_audio_label(title):
+    cleaned = _clean_song_title(title)
+    if len(cleaned) < 3:
+        return True
+    if _GENERIC_AUDIO_RE.match(cleaned):
+        return True
+    key = normal_name(cleaned)
+    if len(key) < 3 or key.isdigit():
+        return True
+    if key in ("original sound", "son original", "original audio", "sound", "audio", "music", "edit"):
+        return True
+    if key.startswith(("original sound ", "son original ", "sonido original ", "som original ", "originalton ")):
+        return True
+    return False
+
+
+def _format_views_short(views):
+    v = float(views or 0.0)
+    if v >= 1_000_000:
+        return f"{v / 1_000_000:.1f}M views"
+    if v >= 1_000:
+        return f"{v / 1_000:.0f}K views"
+    if v > 0:
+        return f"{int(round(v))} views"
+    return ""
+
+
+def rank_trending_songs_from_edits(
+    edit_dna=None,
+    trends=(),
+    *,
+    subject="",
+    category="other",
+    avoid_songs=(),
+    limit=6,
+):
+    """Extract and rank real trending songs used in top-performing TikTok/IG/YT edits.
+
+    Aggregates song signals from ``edit_dna["top_performers"]``,
+    ``edit_dna["audio_hints"]``, ``edit_dna["structure_cues"]["common_audio_trends"]``,
+    and ``trends`` while filtering out generic ``"original sound"`` / ``"son original"``
+    noise.
+
+    Returns up to ``limit`` dicts:
+    ``[{title, query, source_url, platforms, uses, engagement, score, reason}]``.
+    """
+    dna = edit_dna if isinstance(edit_dna, dict) else {}
+    avoid_keys = {normal_name(x) for x in (avoid_songs or ()) if x and normal_name(x)}
+    avoid_raw = {str(x).strip().casefold() for x in (avoid_songs or ()) if x}
+
+    buckets = {}
+
+    def _add(raw_title, *, platform=None, url=None, views=0.0, likes=0.0,
+             engagement_rate=0.0, perf_score=0.0, uses=1, style_hint="", bonus_weight=0.0):
+        title = _clean_song_title(raw_title)
+        if _is_generic_audio_label(title):
+            return
+        key = normal_name(title)
+        if not key or key in avoid_keys or title.casefold() in avoid_raw:
+            return
+        entry = buckets.get(key)
+        if entry is None:
+            entry = {
+                "title": title,
+                "key": key,
+                "uses": 0,
+                "views": 0.0,
+                "likes": 0.0,
+                "engagement": 0.0,
+                "perf_sum": 0.0,
+                "platforms": set(),
+                "best_url": None,
+                "best_url_views": -1.0,
+                "styles": set(),
+                "bonus": 0.0,
+            }
+            buckets[key] = entry
+        # Prefer the cleaner / more informative casing (e.g. "Artist - Track")
+        if (" - " in title and " - " not in entry["title"]) or (
+            len(title) > len(entry["title"]) and len(title) <= 90
+        ):
+            entry["title"] = title
+        entry["uses"] += max(0, int(uses))
+        v = max(0.0, float(views or 0.0))
+        lk = max(0.0, float(likes or 0.0))
+        er = max(0.0, float(engagement_rate or 0.0))
+        ps = max(0.0, float(perf_score or 0.0))
+        entry["views"] += v
+        entry["likes"] += lk
+        entry["engagement"] += v + 12.0 * lk + (er * max(v, 1000.0))
+        entry["perf_sum"] += ps
+        entry["bonus"] += float(bonus_weight or 0.0)
+        if style_hint:
+            entry["styles"].add(str(style_hint).strip().lower())
+        plat = str(platform or "").strip().lower()
+        if plat in ("tiktok", "instagram", "youtube"):
+            entry["platforms"].add(plat)
+        if isinstance(url, str) and re.match(r"^https?://", url.strip(), re.I):
+            u = url.strip()
+            # Prefer highest-performing edit URL (and prefer real edit URL over generic placeholder)
+            if v >= entry["best_url_views"]:
+                entry["best_url"] = u
+                entry["best_url_views"] = v
+
+    # 1. Top-performing reference edits (highest fidelity: views, likes, platform, URL)
+    for row in (dna.get("top_performers") or ()):
+        if not isinstance(row, dict):
+            continue
+        song_name = row.get("song") or row.get("audio") or ""
+        if not song_name:
+            continue
+        _add(
+            song_name,
+            platform=row.get("platform"),
+            url=row.get("url"),
+            views=row.get("views", 0),
+            likes=row.get("likes", 0),
+            engagement_rate=row.get("engagement_rate", 0),
+            perf_score=row.get("performance_score", 0),
+            uses=1,
+            style_hint=row.get("inferred_style", ""),
+            bonus_weight=0.35,
+        )
+
+    # 2. Structure cues common audio trends
+    struct = dna.get("structure_cues") if isinstance(dna.get("structure_cues"), dict) else {}
+    for item in (struct.get("common_audio_trends") or ()):
+        if isinstance(item, str):
+            _add(item, uses=1, bonus_weight=0.20)
+        elif isinstance(item, (list, tuple)) and item:
+            cnt = int(item[1]) if len(item) > 1 and isinstance(item[1], (int, float)) else 1
+            _add(str(item[0]), uses=cnt, bonus_weight=0.20)
+        elif isinstance(item, dict):
+            _add(
+                item.get("song") or item.get("title") or item.get("audio") or "",
+                platform=item.get("platform"),
+                url=item.get("url"),
+                views=item.get("views", 0),
+                uses=item.get("count") or item.get("uses") or 1,
+                bonus_weight=0.25,
+            )
+
+    # 3. General audio_hints from extract_edit_dna
+    for hint in (dna.get("audio_hints") or ()):
+        if isinstance(hint, str):
+            _add(hint, uses=1, bonus_weight=0.15)
+        elif isinstance(hint, dict):
+            _add(
+                hint.get("song") or hint.get("title") or hint.get("audio") or "",
+                platform=hint.get("platform"),
+                url=hint.get("url"),
+                views=hint.get("views", 0),
+                uses=hint.get("count") or hint.get("uses") or 1,
+                bonus_weight=0.15,
+            )
+
+    # 4. Trends from local music_db_rank / edit research
+    for row in (trends or ()):
+        if not isinstance(row, dict):
+            continue
+        song_name = row.get("title") or row.get("song") or ""
+        if not song_name:
+            continue
+        plats = row.get("platforms") or ()
+        if isinstance(plats, str):
+            plats = [plats]
+        uses = int(row.get("channels") or row.get("uses") or 1)
+        views = float(row.get("views") or 0.0)
+        culture = float(row.get("culture") or 0.0)
+        newest = row.get("newest_days")
+        recency_bonus = 0.25 if (isinstance(newest, (int, float)) and newest <= 30) else (
+            0.12 if (isinstance(newest, (int, float)) and newest <= 90) else 0.0
+        )
+        if plats:
+            for p_idx, p in enumerate(plats):
+                _add(
+                    song_name,
+                    platform=p,
+                    url=row.get("url") if p_idx == 0 else None,
+                    views=views if p_idx == 0 else 0.0,
+                    uses=uses if p_idx == 0 else 0,
+                    perf_score=culture if p_idx == 0 else 0.0,
+                    bonus_weight=(0.25 + recency_bonus) if p_idx == 0 else 0.0,
+                )
+        else:
+            _add(
+                song_name,
+                url=row.get("url"),
+                views=views,
+                uses=uses,
+                perf_score=culture,
+                bonus_weight=0.25 + recency_bonus,
+            )
+
+    if not buckets:
+        return []
+
+    cat_key = str(category or "other").strip().lower()
+    cat_words = set(_CATEGORY_STYLE_KEYWORDS.get(cat_key, ()))
+    dom_style = str(dna.get("dominant_style") or dna.get("recommended_style") or "").strip().lower()
+    subj_tokens = {w for w in re.findall(r"[^\W_]+", str(subject or "").casefold()) if len(w) >= 3}
+
+    ranked = []
+    for entry in buckets.values():
+        uses = int(entry["uses"])
+        plats = sorted(entry["platforms"])
+        eng = float(entry["engagement"])
+        views = float(entry["views"])
+
+        # Frequency: strong signal for songs appearing across multiple viral edits
+        freq_score = 0.65 * math.log2(1.0 + uses) + 0.18 * min(uses, 8)
+        # Engagement / views: log10 scale so mega-viral edits rise without drowning multi-use trends
+        eng_score = 0.28 * math.log10(1.0 + max(eng, views))
+        # Multi-platform crossover bonus (TikTok + IG + YT)
+        plat_score = 0.45 * max(0, len(plats) - 1) + (0.15 if plats else 0.0)
+        # Category / style fit
+        title_cf = entry["title"].casefold()
+        fit_score = 0.0
+        if any(w in title_cf for w in cat_words):
+            fit_score += 0.30
+        if dom_style and dom_style in entry["styles"]:
+            fit_score += 0.35
+        if subj_tokens and any(tok in title_cf for tok in subj_tokens):
+            fit_score += 0.15
+        perf_bonus = min(0.8, 0.35 * entry["perf_sum"]) + min(0.8, entry["bonus"])
+
+        total_score = freq_score + eng_score + plat_score + fit_score + perf_bonus
+
+        parts = [f"used in {uses} edit{'s' if uses != 1 else ''}"]
+        if plats:
+            parts.append("across " + "/".join(plats))
+        v_str = _format_views_short(views)
+        if v_str:
+            parts.append(f"({v_str})")
+        reason = " ".join(parts)
+
+        title = entry["title"]
+        ranked.append({
+            "title": title,
+            "query": f"{title} official audio",
+            "source_url": entry["best_url"],
+            "platforms": plats,
+            "uses": uses,
+            "engagement": round(eng, 2),
+            "score": round(total_score, 4),
+            "reason": reason,
+        })
+
+    ranked.sort(key=lambda r: (-r["score"], -r["uses"], -r["engagement"], r["title"].casefold()))
+    return ranked[:max(1, int(limit))]
+
+
+def _resolve_ytdlp_prefix(ytdlp_prefix=None):
+    if ytdlp_prefix:
+        return list(ytdlp_prefix)
+    exe = shutil.which("yt-dlp")
+    if exe:
+        return [exe]
+    return [sys.executable, "-m", "yt_dlp"]
+
+
+def _remaining_timeout(timeout, deadline):
+    t = float(timeout)
+    if deadline is None:
+        return max(1.0, t)
+    rem = float(deadline) - time.monotonic()
+    if rem <= 0.5:
+        return 0.0
+    return min(t, rem)
+
+
+def fetch_trending_audio(
+    candidate,
+    cache_dir,
+    *,
+    ytdlp_prefix=None,
+    timeout=90,
+    deadline=None,
+):
+    """Fetch audio for a ranked trending song candidate, caching by content hash.
+
+    Checks local ``music-library`` and ``<cache_dir>/trending_audio`` first.
+    Otherwise downloads audio-only (``bestaudio/ba`` extracted to ``.m4a`` via
+    ``yt-dlp``) with strict timeout and ``--max-filesize 25M``. Respects
+    ``EDITOR_ONLINE_MUSIC=0``.
+    """
+    if not _online_music_enabled():
+        return None
+    if not isinstance(candidate, dict):
+        return None
+
+    title = _clean_song_title(candidate.get("title") or "")
+    source_url = candidate.get("source_url")
+    if isinstance(source_url, str):
+        source_url = source_url.strip()
+        if not re.match(r"^https?://", source_url, re.I):
+            source_url = None
+    else:
+        source_url = None
+    query = _clean_song_title(candidate.get("query") or "") or (f"{title} official audio" if title else "")
+    if not title and not source_url and not query:
+        return None
+
+    cache_root = Path(cache_dir)
+    # 1. Check authorized local music-library first (zero download if already present)
+    if title:
+        try:
+            local_hit = exact_named(library_path(cache_root), title)
+            if local_hit is not None and Path(local_hit[0]).is_file():
+                return Path(local_hit[0])
+        except (ValueError, OSError):
+            pass
+
+    # 2. Check trending_audio cache by deterministic key hash
+    cache_key_src = normal_name(title) or (source_url or query).casefold()
+    digest = hashlib.sha256(cache_key_src.encode("utf-8")).hexdigest()[:16]
+    trending_dir = cache_root / "trending_audio"
+    if trending_dir.is_dir():
+        for ext in (".m4a", ".mp3", ".wav", ".opus", ".ogg", ".flac", ".aac"):
+            cached = trending_dir / f"{digest}{ext}"
+            try:
+                if cached.is_file() and cached.stat().st_size > 1024:
+                    return cached
+            except OSError:
+                continue
+
+    if _remaining_timeout(timeout, deadline) <= 0.0:
+        return None
+
+    trending_dir.mkdir(parents=True, exist_ok=True)
+    prefix = _resolve_ytdlp_prefix(ytdlp_prefix)
+
+    targets = []
+    if source_url:
+        targets.append(source_url)
+    if query:
+        targets.append(f"ytsearch3:{query}")
+
+    for target in targets:
+        rem = _remaining_timeout(timeout, deadline)
+        if rem <= 0.0:
+            return None
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f"trend_{digest}_", dir=str(trending_dir)))
+        try:
+            out_tmpl = str(tmp_dir / "track.%(ext)s")
+            cmd = [
+                *prefix,
+                "-f", "bestaudio/ba",
+                "-x", "--audio-format", "m4a",
+                "--no-playlist",
+                "--max-downloads", "1",
+                "--max-filesize", "25M",
+                "--no-part",
+                "--no-warnings",
+                "-o", out_tmpl,
+                target,
+            ]
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=max(2.0, rem),
+                check=False,
+            )
+            # Find any downloaded audio file (even if yt-dlp exited 101 due to --max-downloads)
+            audio_files = [
+                p for p in sorted(tmp_dir.iterdir())
+                if p.is_file() and p.suffix.casefold() in AUDIO_EXT and p.stat().st_size > 1024
+            ]
+            if audio_files:
+                src_file = audio_files[0]
+                dest = trending_dir / f"{digest}{src_file.suffix.casefold()}"
+                try:
+                    os.replace(str(src_file), str(dest))
+                except OSError:
+                    shutil.copy2(str(src_file), str(dest))
+                if dest.is_file() and dest.stat().st_size > 1024:
+                    return dest
+            # If returncode failed and nothing downloaded, fall through to next target
+            _ = proc.returncode
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    return None
+
+
+def resolve_automatic_soundtrack(
+    cache,
+    wd,
+    brief,
+    motion,
+    ref_bpm,
+    trends,
+    seconds,
+    avoid,
+    online,
+    prepare,
+    fit,
+    style,
+    progress,
+    seed,
+    *,
+    exclude_ids=(),
+    allow_starter_fallback=True,
+    named_song=None,
+    nomusic=False,
+    original=False,
+    style_hint=None,
+    category=None,
+    fallback_when_unusable=False,
+    edit_dna=None,
+    allow_online_trending=True,
+    fetch_trending_fn=None,
+    ytdlp_prefix=None,
+    deadline=None,
+):
+    """Resolve an automatic soundtrack with strict 3-tier priority:
+    1. Real trending songs researched from TikTok/IG/YT edits of the subject/category
+       (when ``online=True``, ``allow_online_trending=True``, and ``EDITOR_ONLINE_MUSIC != 0``).
+    2. Authorized local library (``music-library``) via :func:`pick`.
+    3. Strict last resort: transparent, style-matched procedural starter beat ONLY when
+       both online trending research and local library return nothing (e.g. offline fresh install).
+
+    Never substitutes for ``nomusic``, ``original``, or an explicit ``named_song``.
+    """
+    if nomusic or original:
+        return None, None
+    if named_song and str(named_song).strip():
+        return None, None
+
+    profile = direction(str(brief or ""), float(motion or 0.5), ref_bpm, trends or [])
+    excluded = {x for x in (exclude_ids or ()) if isinstance(x, str) and re.fullmatch(r"[0-9a-f]{64}", x)}
+
+    # Priority 1: Research, fetch, and audition real trending songs from social edits
+    if online and allow_online_trending and _online_music_enabled():
+        ranked_trending = rank_trending_songs_from_edits(
+            edit_dna=edit_dna,
+            trends=trends or (),
+            subject=str(brief or ""),
+            category=str(category or "other"),
+            avoid_songs=avoid or (),
+            limit=6,
+        )
+        top_candidates = ranked_trending[:4]
+        if top_candidates:
+            if progress:
+                progress(f"Auditioning top {len(top_candidates)} trending song(s) from real social edits.")
+            fetcher = fetch_trending_fn or (
+                lambda cand, cdir: fetch_trending_audio(
+                    cand, cdir, ytdlp_prefix=ytdlp_prefix, deadline=deadline,
+                )
+            )
+            fetched_items = []
+            seen_digests = set()
+            for cand in top_candidates:
+                if deadline is not None and time.monotonic() >= float(deadline):
+                    break
+                try:
+                    path = fetcher(cand, Path(cache))
+                except Exception:
+                    path = None
+                if not path:
+                    continue
+                path = Path(path)
+                if not path.is_file():
+                    continue
+                try:
+                    digest = fingerprint(path)
+                except OSError:
+                    continue
+                if digest in seen_digests or digest in excluded:
+                    continue
+                seen_digests.add(digest)
+                item = {
+                    "title": cand["title"],
+                    "artist": "",
+                    "tags": list(cand.get("platforms") or ()),
+                    "source": TRENDING_AUDIO_SOURCE,
+                    "filename": path.name,
+                    "path": str(path),
+                    "id": digest,
+                    "platforms": list(cand.get("platforms") or ()),
+                    "uses": int(cand.get("uses") or 1),
+                    "engagement": float(cand.get("engagement") or 0.0),
+                    "trend_reason": cand.get("reason") or "",
+                    "source_url": cand.get("source_url"),
+                }
+                fetched_items.append((path, item))
+
+            if fetched_items:
+                aud_style = dict(style or {}, target_energy=profile["energy"])
+                mus, sound = audition(
+                    fetched_items, profile, trends or [], seconds, avoid or [], prepare, fit, aud_style,
+                )
+                if mus is not None and sound is not None:
+                    vibe = classify_song_vibe(
+                        mus,
+                        title=sound.get("title", ""),
+                        tags=sound.get("platforms") or sound.get("tags") or (),
+                    )
+                    sound = dict(
+                        sound,
+                        source=TRENDING_AUDIO_SOURCE,
+                        platforms=list(sound.get("platforms") or ()),
+                        uses=int(sound.get("uses") or 1),
+                        vibe=vibe,
+                        trend_reason=sound.get("trend_reason") or "",
+                        generated=False,
+                    )
+                    if progress:
+                        plat_txt = "/".join(sound["platforms"]) if sound["platforms"] else "social edits"
+                        progress(
+                            f"Selected trending song: {sound['title']} "
+                            f"({sound['uses']} edit(s) on {plat_txt}, {sound.get('bpm') or round(vibe['bpm'])} BPM)."
+                        )
+                    return mus, sound
+
+    # Priority 2: Authorized local music-library
+    rows = inventory(library_path(cache))
+    if rows:
+        mus, sound = pick(
+            cache, wd, brief, motion, ref_bpm, trends, seconds, avoid, online,
+            prepare, fit, style, progress, seed, exclude_ids=exclude_ids,
+        )
+        if mus is not None and sound is not None:
+            if "vibe" not in sound:
+                sound = dict(
+                    sound,
+                    vibe=classify_song_vibe(mus, title=sound.get("title", ""), tags=sound.get("tags") or ()),
+                )
+            return mus, sound
+        if not fallback_when_unusable:
+            return None, None
+
+    # Priority 3 (strict last resort): Procedural starter beat
+    if not allow_starter_fallback or not starter_fallback_available():
+        if not rows and progress:
+            progress("No authorized local soundtrack library available. No music fabricated.")
+        return None, None
+
+    from . import score
+
+    starter_style = starter_style_for_brief(
+        brief=brief, motion=motion, style_hint=style_hint, profile=profile, category=category,
+    )
+    target_bpm = None
+    if isinstance(ref_bpm, (int, float)) and 65 <= ref_bpm <= 185:
+        target_bpm = float(ref_bpm)
+    dur = max(float(seconds), 4.0)
+    mus = score.generate_starter_track(
+        style_name=starter_style,
+        duration_s=dur,
+        bpm=target_bpm,
+        seed=int(seed or 0),
+    )
+    vibe = classify_song_vibe(mus, title=starter_style, tags=[starter_style])
+    sound = {
+        "title": f"Starter Beat ({starter_style.replace('_', ' ').title()})",
+        "artist": "EditorAI Studio",
+        "source": STARTER_FALLBACK_LABEL,
+        "id": f"starter:{starter_style}:{round(mus['bpm'])}:{int(seed or 0)}",
+        "section": 0.0,
+        "why": f"generated {starter_style} starter beat (drop at {mus['drop']:.1f}s)",
+        "bpm": round(mus["bpm"]),
+        "fit_confidence": "starter fallback",
+        "generated": True,
+        "style": starter_style,
+        "vibe": vibe,
+        "target": profile,
+        "auditions": [],
+    }
+    if progress:
+        progress(f"Using {STARTER_FALLBACK_LABEL} ({starter_style}, {sound['bpm']} BPM).")
+    return mus, sound
+
+
+pick_or_starter = resolve_automatic_soundtrack
+

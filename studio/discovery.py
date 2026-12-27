@@ -30,8 +30,12 @@ COHORTS = {"week": 7, "month": 30, "year": 365, "all": None}
 DAY = 86400
 TTL = 30 * DAY
 APP_ID = 1162101827
+PLATFORMS = ("youtube", "tiktok", "instagram")
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}\Z")
+TIKTOK_ID = re.compile(r"(?:tiktok:)?([0-9]{8,30})\Z")
+INSTAGRAM_ID = re.compile(r"(?:instagram:)?([A-Za-z0-9_-]{6,40})\Z")
 CHANNEL_ID = re.compile(r"UC[A-Za-z0-9_-]{22}\Z")
+SOCIAL_CHANNEL_ID = re.compile(r"(?:(?:tt|ig):)?@?[A-Za-z0-9_.]{1,64}\Z")
 
 
 def _text(x, maxlen, *, empty=False):
@@ -63,8 +67,41 @@ def _id(x, pat):
     return x
 
 
+def _platform(vid):
+    if isinstance(vid, str):
+        if vid.startswith("tiktok:"):
+            return "tiktok"
+        if vid.startswith("instagram:"):
+            return "instagram"
+    return "youtube"
+
+
 def _url(vid):
+    if isinstance(vid, str):
+        if vid.startswith("tiktok:"):
+            return "https://www.tiktok.com/video/" + vid.split(":", 1)[1]
+        if vid.startswith("instagram:"):
+            return "https://www.instagram.com/reel/" + vid.split(":", 1)[1] + "/"
     return "https://www.youtube.com/watch?v=" + vid
+
+
+def _valid_platform_url(platform, raw_id, url):
+    if not isinstance(url, str):
+        return False
+    if platform == "youtube":
+        return url == "https://www.youtube.com/watch?v=" + raw_id
+    p = urlsplit(url)
+    if p.scheme != "https" or p.query or p.fragment:
+        return False
+    if platform == "tiktok":
+        if p.hostname not in ("www.tiktok.com", "tiktok.com"):
+            return False
+        return bool(re.fullmatch(r"(?:/@[A-Za-z0-9_.]{1,40})?/video/" + re.escape(raw_id), p.path))
+    if platform == "instagram":
+        if p.hostname not in ("www.instagram.com", "instagram.com"):
+            return False
+        return bool(re.fullmatch(r"/(?:reel|p)/" + re.escape(raw_id) + r"/?", p.path))
+    return False
 
 
 def _grant(x):
@@ -91,16 +128,43 @@ def _iso(x):
 
 def _validate(row, now):
     allowed = {"kind","id","url","title","channel_id","creator","views","likes",
-               "provenance","observed_at","genre","subject","cohort"}
+               "provenance","observed_at","genre","subject","cohort","platform"}
     if not isinstance(row, dict) or set(row)-allowed or row.get("kind") not in ("creator_supplied","licensed_catalog"):
         raise ValueError("Only permissioned offline records accepted")
-    vid = _id(row.get("id"), VIDEO_ID)
-    if row.get("url") != _url(vid):
+    raw_vid = row.get("id")
+    plat = row.get("platform")
+    if plat is None:
+        plat = _platform(raw_vid)
+    if plat not in PLATFORMS:
+        raise ValueError("Unsupported discovery platform")
+    if plat == "youtube":
+        vid = _id(raw_vid, VIDEO_ID)
+        raw_id = vid
+        cid = _id(row.get("channel_id"), CHANNEL_ID)
+    elif plat == "tiktok":
+        if not isinstance(raw_vid, str):
+            raise ValueError("Invalid provider identifier")
+        m = TIKTOK_ID.fullmatch(raw_vid)
+        if not m:
+            raise ValueError("Invalid TikTok identifier")
+        raw_id = m.group(1)
+        vid = "tiktok:" + raw_id
+        cid = _id(row.get("channel_id"), SOCIAL_CHANNEL_ID)
+    else:
+        if not isinstance(raw_vid, str):
+            raise ValueError("Invalid provider identifier")
+        m = INSTAGRAM_ID.fullmatch(raw_vid)
+        if not m:
+            raise ValueError("Invalid Instagram identifier")
+        raw_id = m.group(1)
+        vid = "instagram:" + raw_id
+        cid = _id(row.get("channel_id"), SOCIAL_CHANNEL_ID)
+    if not _valid_platform_url(plat, raw_id, row.get("url")):
         raise ValueError("Canonical URL does not match ID")
     at = _instant(row.get("observed_at"))
     if at > now or at <= now - TTL:
         raise ValueError("Stale or future observation")
-    fields = (vid, _text(row.get("title"), 200), _id(row.get("channel_id"), CHANNEL_ID),
+    fields = (vid, _text(row.get("title"), 200), cid,
               _text(row.get("creator"), 120), _count(row.get("views")),
               _count(row.get("likes")), row["kind"], _grant(row.get("provenance")), at)
     return fields, _scope(row.get("genre"),row.get("subject",""),row.get("cohort","all"))
@@ -204,7 +268,7 @@ class Catalog:
                 continue
             seen.add(vid)
             creators[cid]=creators.get(cid,0)+1
-            result.append(dict(id=vid,url=_url(vid),title=title,creator=creator,channel_id=cid,
+            result.append(dict(id=vid,platform=_platform(vid),url=_url(vid),title=title,creator=creator,channel_id=cid,
                  views=views,likes=likes,source=kind,provenance=origin,observed_at=_iso(obs),
                  bucket_provenance=hit_origin,bucket_observed_at=_iso(hit_at),
                  expires_at=_iso(min(obs,hit_at)+TTL),match="subject" if subject and subject==matched else "bucket"))
@@ -288,6 +352,42 @@ def youtube_page(genre, subject="", cohort="all", *, key, limit=20, clock=time.t
         except (KeyError,AttributeError,TypeError,ValueError,OverflowError,OSError):
             continue
     return _report(genre,subject,cohort,[result[x] for x in ids if x in result])
+
+
+def multiplatform_page(
+    genre,
+    subject="",
+    cohort="all",
+    *,
+    platforms=("tiktok", "instagram", "youtube"),
+    limit_per_platform=12,
+    style_hint=None,
+    ytdlp_prefix=None,
+    yt_search_fn=None,
+    deadline=None,
+):
+    """Ephemeral multi-platform social discovery page (TikTok, Instagram Reels, YouTube)."""
+    genre, subject, cohort = _scope(genre, subject, cohort)
+    if type(limit_per_platform) is not int or not 1 <= limit_per_platform <= 50:
+        raise ValueError("Limit must be 1..50")
+    from studio.social_sources import discover_multiplatform
+    query_subject = subject or GENRES[genre]
+    res = discover_multiplatform(
+        query_subject,
+        genre,
+        GENRES[genre],
+        platforms=platforms,
+        limit_per_platform=limit_per_platform,
+        ytdlp_prefix=ytdlp_prefix,
+        yt_search_fn=yt_search_fn,
+        deadline=deadline,
+        style_hint=style_hint,
+    )
+    report = _report(genre, subject, cohort, res["candidates"])
+    report["platforms"] = list(res["by_platform"])
+    report["platform_status"] = res["platform_status"]
+    report["edit_dna"] = res["edit_dna"]
+    return report
 
 
 def _jsonl(path):

@@ -371,3 +371,26 @@ def rejected_foregrounds(plan):
             p.pop("layered_treatment",None)
             p["layer_review"]=dict(review,decision="clean fallback",rerendered=bool(review.get("applied")))
     return rerender
+
+
+def spring_smooth_centers(centers, fps=30.0, *, stiffness=28.0, damping=10.6, max_velocity=0.65, deadzone=0.012):
+    """Apply spring-damped smoothing with velocity clamping to a 1D normalized center trajectory.
+
+    Eliminates jittery horizontal crop jumps on 16:9 -> 9:16 vertical reframes
+    while keeping panning responsive and cinema-smooth.
+    """
+    arr = np.asarray(centers, dtype=np.float64)
+    if arr.ndim != 1 or len(arr) == 0:
+        return arr.copy()
+    from .fx_engine import SpringCameraTracker
+    tracker = SpringCameraTracker(
+        fps=float(fps), stiffness=stiffness, damping=damping, max_velocity=max_velocity, deadzone=deadzone
+    )
+    out = np.empty_like(arr)
+    for i, val in enumerate(arr):
+        cx, _ = tracker.step(float(val), 0.5, hard_cut=(i == 0))
+        out[i] = cx
+    return out
+
+
+from .fx_engine import SpringCameraTracker  # noqa: E402,F401

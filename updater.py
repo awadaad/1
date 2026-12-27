@@ -27,7 +27,7 @@ VERSION = re.compile(r'(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})(?:\.([1-9]\d{0,5}))?-d
 SHA = re.compile('[0-9a-f]{40}')
 # Source Git blob limits shared by retrieval and every package verifier,
 # including the publisher and extracted pilot. Include SHA256SUMS itself.
-MAX_RELEASE_FILES = 256
+MAX_RELEASE_FILES = 512
 MAX_RELEASE_BYTES = 16_000_000
 REQUIRED = set('start_editor_bot.bat launch.py editor_ai.py requirements.txt windows.txt studio/__init__.py studio/runtime.py studio/competition.py studio/momentum.py studio/timing.py studio/critic.py studio/dashboard.py studio/score.py RELEASE.md README.md'.split())
 
@@ -61,7 +61,7 @@ def filename(name):
     check(len(name)<=160 and all(re.fullmatch(r'[A-Za-z0-9_.-]+',p) and not p.endswith('.')
           and not PureWindowsPath(p).is_reserved() and p.lower()!='.git' for p in parts),
           'Unsafe release path')
-    check(name.endswith(('.md','.py','.bat','.txt','.json')) or name in ('.gitignore','.env.example','SHA256SUMS'),
+    check(name.endswith(('.md','.py','.bat','.txt','.json')) or name in ('.gitignore','.gitattributes','.env.example','SHA256SUMS'),
           'Unexpected file type')
     return name
 
@@ -648,7 +648,19 @@ def verify(files,version,sha):
         digest,sep,name=line.partition('  ')
         check(sep and name not in expected,'Invalid checksum record')
         expected[name]=digest
-    check(expected==actual,'Release manifest mismatch')
+    if expected!=actual:
+        crlf_drift = [
+            n for n, data in files.items()
+            if n != 'SHA256SUMS' and expected.get(n) != actual.get(n)
+            and b'\r\n' in data
+            and hashlib.sha256(data.replace(b'\r\n', b'\n')).hexdigest() == expected.get(n)
+        ]
+        if crlf_drift:
+            raise Failure(
+                f'Release manifest mismatch ({len(crlf_drift)} file(s) have CRLF/LF line-ending drift, '
+                f'e.g. {crlf_drift[0]}; re-checkout with .gitattributes / git checkout -- .)'
+            )
+        raise Failure('Release manifest mismatch')
     fingerprint=hashlib.sha256(manifest).hexdigest()
     if version=='9.26-dev':
         check(sha==LEGACY and fingerprint==LEGACY_HASH,'Unrecognized legacy release')

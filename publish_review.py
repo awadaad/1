@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parent
 REPO = 'awadaad/lplplwok'
 URL = 'https://github.com/' + REPO + '.git'
 FILES = set("""
+.gitattributes studio/social_sources.py studio/edit_styles.py studio/fx_engine.py studio/sound_design.py studio/telegram_ux.py tests/test_telegram_ux.py
+tests/test_social_sources.py tests/test_edit_styles.py tests/test_fx_engine.py tests/test_sound_design.py tests/test_infra_fixes.py tests/test_integration_e2e.py
 CRITIC_COLOR_SHOTS.md FACTUAL_RENDER_PICTURE.md tests/test_critic_color_shots.py tests/test_factual_render_picture.py
 PERMISSIONED_REFERENCE_EVIDENCE.md tests/test_grounded_anchor_repair.py
 ADAPTIVE_CANDIDATES.md tests/test_adaptive_candidates.py AWARD_DISCOVERY_LEDGER.md
@@ -70,6 +72,29 @@ def run(cwd, *cmd):
 def inventory(folder):
     return {f.relative_to(folder).as_posix():hashlib.sha256(f.read_bytes()).hexdigest()
             for f in folder.rglob('*') if f.is_file()}
+
+
+def write_manifest(root=ROOT, files=None):
+    """Regenerate SHA256SUMS atomically with LF endings for the exact release allowlist."""
+    allowlist = sorted(FILES if files is None else files)
+    hashes = {}
+    for item in allowlist:
+        src = root / item
+        require(src.is_file() and not src.is_symlink() and not src.is_junction(),
+                'Missing file or link ' + item)
+        hashes[item] = hashlib.sha256(src.read_bytes()).hexdigest()
+    payload = ''.join(f'{hashes[k]}  {k}\n' for k in allowlist).encode('ascii')
+    with tempfile.NamedTemporaryFile('wb', dir=root, delete=False) as out:
+        out.write(payload)
+        out.flush()
+        os.fsync(out.fileno())
+        tmp_path = Path(out.name)
+    try:
+        os.replace(tmp_path, root / 'SHA256SUMS')
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return hashes
 
 
 def scan(folder):
@@ -321,7 +346,14 @@ def release(publish):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--publish',action='store_true')
-    release(parser.parse_args().publish)
+    parser.add_argument('--refresh-manifest',action='store_true',
+                        help='Regenerate SHA256SUMS in place from the FILES allowlist')
+    args=parser.parse_args()
+    if args.refresh_manifest:
+        hashes=write_manifest(ROOT,FILES)
+        print('Refreshed SHA256SUMS for',len(hashes),'files',flush=True)
+        return
+    release(args.publish)
 
 
 if __name__=='__main__':

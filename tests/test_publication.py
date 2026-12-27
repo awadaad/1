@@ -91,12 +91,13 @@ class Publish(unittest.TestCase):
         # Real stage + Git ZIP export, disposable local repo only. The scanner
         # and expensive runtime gate are intentionally mocked by setUp.
         self._local_release_version()
+        limit=updater.MAX_RELEASE_FILES
         base=set(pub.FILES)
-        for n in range(256-len(base)):
+        for n in range(limit-len(base)):
             name=f'extra-{n}.json'
             (self.src/name).write_text('{}')
             base.add(name)
-        self.assertEqual(len(base)+1,257)  # includes generated SHA256SUMS
+        self.assertEqual(len(base)+1,limit+1)  # includes generated SHA256SUMS
         saved=self.refs()
         with patch.object(pub,'FILES',base):
             with self.assertRaisesRegex(updater.Failure,'Invalid tree size'):

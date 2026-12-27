@@ -227,24 +227,25 @@ class Updates(unittest.TestCase):
                              for name,data in payload.items())
             with patch.object(u,'execute',side_effect=[b'',u.URL.encode(),b'',sha.encode(),entries,*payload.values()]):
                 return u.Github().files(sha)
+        limit=u.MAX_RELEASE_FILES
         tree['metadata.json']=b'""'
-        for n in range(256-len(tree)):
+        for n in range(limit-len(tree)):
             tree[f'metadata-{n}.json']=b'{}'
         manifest(tree)
-        extra=16_000_000-sum(map(len,tree.values()))
+        extra=u.MAX_RELEASE_BYTES-sum(map(len,tree.values()))
         tree['metadata.json']=b'"'+b'x'*extra+b'"'
         manifest(tree)
-        self.assertEqual(len(tree),256)
-        self.assertEqual(sum(map(len,tree.values())),16_000_000)
+        self.assertEqual(len(tree),limit)
+        self.assertEqual(sum(map(len,tree.values())),u.MAX_RELEASE_BYTES)
         self.assertEqual(fetch(tree),tree)
         self.assertEqual(u.verify(tree,version,sha),hashlib.sha256(tree['SHA256SUMS']).hexdigest())
         # Independently exceed each bound, with correct self-consistent hashes.
         over_count=manifest(dict(tree,**{'metadata.json':b'{}','extra.json':b'{}'}))
-        self.assertEqual(len(over_count),257)
-        self.assertLess(sum(map(len,over_count.values())),16_000_000)
+        self.assertEqual(len(over_count),limit+1)
+        self.assertLess(sum(map(len,over_count.values())),u.MAX_RELEASE_BYTES)
         over_bytes=manifest(dict(tree,**{'metadata.json':tree['metadata.json']+b' '}))
-        self.assertEqual(len(over_bytes),256)
-        self.assertEqual(sum(map(len,over_bytes.values())),16_000_001)
+        self.assertEqual(len(over_bytes),limit)
+        self.assertEqual(sum(map(len,over_bytes.values())),u.MAX_RELEASE_BYTES+1)
         for payload,reason in ((over_count,'Invalid tree size'),(over_bytes,'Oversized')):
             with self.subTest(reason=reason):
                 with self.assertRaisesRegex(u.Failure,reason):fetch(payload)
