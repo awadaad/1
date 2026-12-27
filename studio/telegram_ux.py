@@ -158,11 +158,11 @@ def _current_setting(cfg: Mapping[str, Any] | None, section: str) -> str:
         if explicit in _OPTION_LABELS["quality"]:
             return explicit
         cand = c.get("candidates")
-        if cand == 1:
-            return "fast"
+        if cand == 2:
+            return "director"
         if cand == 4:
             return "masterpiece"
-        return "director"
+        return "fast"
     return ""
 
 

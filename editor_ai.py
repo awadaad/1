@@ -4209,8 +4209,33 @@ def slot_energy(cuts, music, L):
     return list((e - e.mean()) / (e.std() + 1e-6))
 
 
-def ai_label_footage(srcs, infos, ans, topic, name, progress, max_frames=180, ref_img=None):
+def ai_label_footage(srcs, infos, ans, topic, name, progress, max_frames=None, ref_img=None, memo=None, signatures=None):
     """The local AI looks at the footage (9 frames per question) and says what happens and how strong it is."""
+    if max_frames is None:
+        try:
+            max_frames = max(18, min(180, int(os.getenv("EDITOR_AI_LABEL_FRAMES", "72"))))
+        except (TypeError, ValueError):
+            max_frames = 72
+    cache_key = None
+    if memo is not None and signatures and len(signatures) == len(ans) and all(s is not None for s in signatures):
+        ref_hash = hashlib.sha256(ref_img.tobytes()).hexdigest()[:16] if isinstance(ref_img, np.ndarray) else ""
+        cache_key = (tuple(signatures), str(topic or ""), str(name or ""), ref_hash, int(max_frames), str(AI.get("model") or ""))
+        cache = getattr(memo, "_ai_label_cache", None)
+        if isinstance(cache, dict) and cache_key in cache:
+            cached_n, cached_rows = cache[cache_key]
+            for an, row in zip(ans, cached_rows):
+                for k, v in row.items():
+                    an[k] = v.copy() if isinstance(v, np.ndarray) else (list(v) if isinstance(v, list) else v)
+                if "ai_hype" in an:
+                    hy = an["ai_hype"]
+                    z = np.where(np.isnan(hy), 0.0, (hy - 5) / 2.5)
+                    an["score"] = an["score"] + 0.6 * z
+                    an["inten"] = an["inten"] + 0.5 * z
+                    an["facesize"] = np.maximum(an["facesize"], 0.2 * an["ai_face"])
+                    an["vis"] = visibility(an)
+                    an["vis_ok"] = True
+            progress(f"Reusing verified AI footage labels ({cached_n} moments)…")
+            return cached_n > 0
     total = sum(min(a["dur"], a.get("dead_from", a["dur"])) for a in ans)
     # Match the actual rounded rate sent to FFmpeg on long collections.
     step = float(f"{max(1.5, total / max_frames):.3f}")
@@ -4289,6 +4314,17 @@ def ai_label_footage(srcs, infos, ans, topic, name, progress, max_frames=180, re
         for an in ans:
             if "ai_subject" in an:
                 an["ai_had_ref"] = True
+    if cache_key is not None and n_done > 0:
+        cache = getattr(memo, "_ai_label_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            setattr(memo, "_ai_label_cache", cache)
+        _keep_keys = ("ai_hype", "ai_bad", "ai_subject", "ai_face", "ai_size", "_observed_types", "ai_had_ref")
+        cache[cache_key] = (
+            n_done,
+            [{k: (an[k].copy() if isinstance(an[k], np.ndarray) else (list(an[k]) if isinstance(an[k], list) else an[k]))
+              for k in _keep_keys if k in an} for an in ans],
+        )
     log(f"AI labelled {n_done} moments of footage")
     return n_done > 0
 
@@ -9574,7 +9610,7 @@ def flow_interp2(a, b, alpha, holder):
     if holder.get("flow2") is None:
         if _DIS2 is None:
             _DIS2 = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
-        sc = 0.5 if w > 1300 else (0.75 if w > 700 else 1.0)
+        sc = 0.35 if w > 1300 else (0.6 if w > 700 else 1.0)
         ga = cv2.cvtColor(cv2.resize(a, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
         gb = cv2.cvtColor(cv2.resize(b, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
         f01 = _DIS2.calc(ga, gb, None)
@@ -9607,8 +9643,8 @@ def flow_interp2(a, b, alpha, holder):
     vb = cv2.remap(v1, gx + ft1[..., 0], gy + ft1[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     wa_ = (1 - t) * (va + 0.08)
     wb_ = t * (vb + 0.08)
-    den = wa_ + wb_
-    out = (wa.astype(np.float32) * (wa_ / den)[..., None] + wb.astype(np.float32) * (wb_ / den)[..., None])
+    w_b = (wb_ / (wa_ + wb_))[..., None]
+    out = wa + (wb.astype(np.float32) - wa) * w_b
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
@@ -9756,43 +9792,98 @@ class ShotReader:
             self.flow_key = None
 
 
-def add_glow(img, strength):
+_SRGB_TO_LIN_256 = (np.arange(256, dtype=np.float32) / 255.0) ** 2.2
+_LIN_TO_SRGB_N = 4095
+_LIN_TO_SRGB_LUT = np.clip(
+    (np.arange(_LIN_TO_SRGB_N + 1, dtype=np.float32) / _LIN_TO_SRGB_N) ** (1.0 / 2.2) * 255.0 + 0.5,
+    0, 255,
+).astype(np.uint8)
+
+
+def _gpu_srgb_bloom_blend(img, bloom_small, strength, processor=None):
+    """Exact linear-light screen blend on CUDA GPU (~4 ms vs ~308 ms CPU at 1080p)."""
+    try:
+        proc = processor or gpu_compositor.get_gpu_processor("auto")
+        if proc is None or getattr(proc, "backend", "cpu") != "cuda":
+            return None
+        import torch
+        import torch.nn.functional as F
+        dev = proc.device
+        h, w = img.shape[:2]
+        with torch.no_grad():
+            base = torch.from_numpy(img).to(device=dev, non_blocking=False).float().mul_(1.0 / 255.0).pow_(2.2)
+            bt = torch.from_numpy(np.ascontiguousarray(bloom_small)).to(device=dev).permute(2, 0, 1).unsqueeze(0)
+            bt = F.interpolate(bt, size=(h, w), mode="bilinear", align_corners=False)
+            bloom = bt.squeeze(0).permute(1, 2, 0).mul_(float(strength) * 2.1).clamp_(0.0, 1.0)
+            out = 1.0 - (1.0 - base) * (1.0 - bloom)
+            out = out.clamp_(0.0, 1.0).pow_(1.0 / 2.2).mul_(255.0).add_(0.5).clamp_(0.0, 255.0).to(torch.uint8)
+            return out.cpu().numpy()
+    except Exception:
+        return None
+
+
+def add_glow(img, strength, processor=None):
     """Bloom / Deep Glow: light spills only from the frame's real highlights (relative threshold with a soft knee,
     so a bright scene doesn't turn into haze and a dark scene's lamps don't explode), several radii, added in linear
     light and screen-blended so highlights roll off instead of clipping flat."""
     if strength <= 0.01:
         return img
     h, w = img.shape[:2]
-    small = cv2.resize(img, (max(8, w // 4), max(8, h // 4)), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
-    lin = small ** 2.2
+    small = cv2.resize(img, (max(8, w // 4), max(8, h // 4)), interpolation=cv2.INTER_AREA)
+    lin = _SRGB_TO_LIN_256[small]
     lum = lin @ np.array([0.0722, 0.7152, 0.2126], np.float32)       # BGR
     thr = max(0.32, float(np.percentile(lum, 96)))                    # the top highlights of THIS frame
     knee = 0.5 * thr
     x = np.clip((lum - (thr - knee)) / (2 * knee), 0, 1)
     wgt = np.where(lum > thr + knee, 1.0, x * x)                       # soft knee
     bright = lin * wgt[..., None]
-    bloom = cv2.GaussianBlur(bright, (0, 0), 2.5) * 0.45 + cv2.GaussianBlur(bright, (0, 0), 8) * 0.35 \
+    bloom_s = cv2.GaussianBlur(bright, (0, 0), 2.5) * 0.45 + cv2.GaussianBlur(bright, (0, 0), 8) * 0.35 \
         + cv2.GaussianBlur(bright, (0, 0), 22) * 0.3
-    bloom = cv2.resize(bloom, (w, h), interpolation=cv2.INTER_LINEAR) * float(strength) * 2.1
-    base = (img.astype(np.float32) / 255.0) ** 2.2
-    out = 1.0 - (1.0 - base) * (1.0 - np.clip(bloom, 0, 1))
-    return np.clip(out ** (1 / 2.2) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    if h * w >= 250000:
+        gpu_out = _gpu_srgb_bloom_blend(img, bloom_s, strength, processor=processor)
+        if gpu_out is not None:
+            return gpu_out
+    bloom = np.clip(cv2.resize(bloom_s, (w, h), interpolation=cv2.INTER_LINEAR) * (float(strength) * 2.1), 0.0, 1.0)
+    base = _SRGB_TO_LIN_256[img]
+    out = 1.0 - (1.0 - base) * (1.0 - bloom)
+    idx = np.clip((out * _LIN_TO_SRGB_N + 0.5).astype(np.int32), 0, _LIN_TO_SRGB_N)
+    return _LIN_TO_SRGB_LUT[idx]
 
 
-def exposure_flash(img, a, glow=True):
+def exposure_flash(img, a, glow=True, processor=None):
     """A camera-like flash: exposure pushed up in linear light (highlights burn out first, the picture stays
     readable, blacks don't turn milky grey) with bloom; only the very peak goes near white. a = 0..1."""
     if a <= 0.005:
         return img
     a = float(min(1.0, a))
-    x = (img.astype(np.float32) / 255.0) ** 2.2
-    gain = 1.0 + 9.0 * a ** 1.3
-    y = x * gain
-    y = np.clip((1.0 - np.exp(-1.6 * y)) / (1.0 - math.exp(-1.6)), 0, 1)   # filmic shoulder, no hard clip
-    y = y + (1.0 - y) * max(0.0, a - 0.75) * 1.2                       # the peak frame: near white
-    out = np.clip(y ** (1 / 2.2) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    out = None
+    if img.shape[0] * img.shape[1] >= 250000:
+        try:
+            proc = processor or gpu_compositor.get_gpu_processor("auto")
+            if proc is not None and getattr(proc, "backend", "cpu") == "cuda":
+                import torch
+                with torch.no_grad():
+                    x = torch.from_numpy(img).to(device=proc.device).float().mul_(1.0 / 255.0).pow_(2.2)
+                    gain = 1.0 + 9.0 * (a ** 1.3)
+                    y = x.mul_(gain)
+                    denom = 1.0 - math.exp(-1.6)
+                    y = ((1.0 - torch.exp(y.mul_(-1.6))) / denom).clamp_(0.0, 1.0)
+                    peak = max(0.0, a - 0.75) * 1.2
+                    if peak > 0.0:
+                        y = y + (1.0 - y) * peak
+                    out = y.clamp_(0.0, 1.0).pow_(1.0 / 2.2).mul_(255.0).add_(0.5).clamp_(0.0, 255.0).to(torch.uint8).cpu().numpy()
+        except Exception:
+            out = None
+    if out is None:
+        x = _SRGB_TO_LIN_256[img]
+        gain = 1.0 + 9.0 * a ** 1.3
+        y = x * gain
+        y = np.clip((1.0 - np.exp(-1.6 * y)) / (1.0 - math.exp(-1.6)), 0, 1)   # filmic shoulder, no hard clip
+        y = y + (1.0 - y) * max(0.0, a - 0.75) * 1.2                       # the peak frame: near white
+        idx = np.clip((y * _LIN_TO_SRGB_N + 0.5).astype(np.int32), 0, _LIN_TO_SRGB_N)
+        out = _LIN_TO_SRGB_LUT[idx]
     out = cv2.addWeighted(img, 1 - min(1.0, a * 1.5), out, min(1.0, a * 1.5), 0)
-    return add_glow(out, 0.9 * a) if glow else out
+    return add_glow(out, 0.9 * a, processor=processor) if glow else out
 
 
 def chroma_split(img, amt):
@@ -11060,11 +11151,11 @@ def eye_glow(img, eyes, fw, color, strength=1.0, t=0.0, T=1.0, pulse=0.0, streak
             + bloom[..., None] * col_lin * 0.22
             + strk[..., None] * (0.35 * white + 0.65 * col_lin) * 0.55) * amt
     glow = cv2.resize(glow, (X1 - X0, Y1 - Y0), interpolation=cv2.INTER_LINEAR)
-    roi = img[Y0:Y1, X0:X1].astype(np.float32) / 255.0
-    lin = roi ** 2.2
+    lin = _SRGB_TO_LIN_256[img[Y0:Y1, X0:X1]]
     lin = 1.0 - (1.0 - lin) * (1.0 - np.clip(glow, 0, 1))       # screen blend in linear light
     out = img.copy()
-    out[Y0:Y1, X0:X1] = np.clip(lin ** (1 / 2.2) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    idx = np.clip((lin * _LIN_TO_SRGB_N + 0.5).astype(np.int32), 0, _LIN_TO_SRGB_N)
+    out[Y0:Y1, X0:X1] = _LIN_TO_SRGB_LUT[idx]
     return out
 
 
@@ -11722,7 +11813,7 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                     a_ = p.get("flash_mix", 0.8) * (1 - t / 0.12) ** 1.6
                     out = cv2.addWeighted(out, 1 - a_, white, a_, 0)
                     g += 1.0 * (1 - t / 0.12)
-                out = add_glow(out, g)
+                out = add_glow(out, g, processor=gpu_proc)
                 if style.get("glints"):
                     out = star_glints(out, style["glints"])
                 if style.get("vhs"):
@@ -11741,7 +11832,7 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                     a = 1.0 if t < 0.035 else (1 - (t - 0.035) / 0.205) ** 1.5
                     out = cv2.addWeighted(out, 1 - a, white, a, 0)
                 elif p.get("flash") and t < 0.18:
-                    out = exposure_flash(out, (1 - t / 0.18) ** 1.6, glow=False)
+                    out = exposure_flash(out, (1 - t / 0.18) ** 1.6, glow=False, processor=gpu_proc)
                 erased_anchor_by="transition-crop" if anchor_erasure is not None else None
                 for h in active:
                     if h[1] == "glitch":
@@ -16403,8 +16494,9 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
     if AI.get("ok"):
         release_whisper()
         try:
+            _label_sigs = [dict(zip(source_indices, signatures)).get(an["source_index"]) for an in ans] if memo is not None else None
             ai_label_footage(srcs, infos, ans, o.get("topic") or o.get("name") or "", o.get("name"), progress,
-                             ref_img=(o.get("_ident") or {}).get("img"))
+                             ref_img=(o.get("_ident") or {}).get("img"), memo=memo, signatures=_label_sigs)
         except Cancelled:
             raise
         except Exception as e:
@@ -17139,17 +17231,24 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
         log("QC:", n_)
     story_before_repair=director.story_alignment(plan,style.get("_story"),rendered=True)
     repair_history=[]
-    if mode=="montage" and director.repair_targets(qc,plan):
+    _fast_quality = o.get("quality") in ("fast", "quick")
+    _qc_for_repair = ({**qc, "soft": []} if _fast_quality and not (qc.get("frozen") or qc.get("black") or qc.get("flashcut") or qc.get("repeat")) else qc)
+    if mode=="montage" and director.repair_targets(_qc_for_repair,plan):
         import copy
         rejected={}
         trimmed=set()
         fit_retimed=set()
         # Bounded independent repairs: a bad replacement for one shot must
         # not cancel a good replacement for another, nor erase the story.
-        # Eligibility abstentions are not full renders. Keep the existing
-        # hard four-render cap, and separately bound the eligibility checks so
-        # a later viable defect is not starved by four impossible choices.
-        repair_render_limit=4
+        # Eligibility abstentions are not full renders. Fast mode caps at 1
+        # targeted repair render to avoid burning 40+ minutes re-rendering the
+        # entire timeline over minor soft-shot advisories; full/director mode
+        # retains the 4-render cap (or explicit EDITOR_REPAIR_RENDERS).
+        _default_repairs = 1 if _fast_quality else 4
+        try:
+            repair_render_limit = max(0, min(4, int(os.getenv("EDITOR_REPAIR_RENDERS", str(o.get("repair_renders", _default_repairs))))))
+        except (TypeError, ValueError):
+            repair_render_limit = _default_repairs
         repair_proposal_limit=12
         repair_renders=0
         for _proposal in range(repair_proposal_limit):
@@ -20128,6 +20227,8 @@ class Bot:
                 opts["original"] = True
             if prefs.get("quality_mode"):
                 opts["quality"] = prefs["quality_mode"]
+            elif not prefs.get("candidates") and not os.getenv("EDITOR_CANDIDATES"):
+                opts["quality"] = "fast"
             if isinstance(prefs.get("candidates"), int) and 1 <= prefs["candidates"] <= 4:
                 opts["candidates"] = prefs["candidates"]
             if prefs.get("watermark"):
