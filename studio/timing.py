@@ -175,6 +175,7 @@ def align(plan, paths, infos, music, fps, detect):
         return
     counts = frame_counts([p["dur"] for p in plan], fps)
     frame = round(plan[0].get('t0', 0) * fps)
+    jobs = []
     for p, count in zip(plan, counts):
         first = frame
         frame += count
@@ -196,9 +197,19 @@ def align(plan, paths, infos, music, fps, detect):
             continue
         start, i = p['s'], p['src']
         end = min(start + p['span'], infos[i]['duration'])
-        source_fps=min(fps, infos[i].get('fps') or fps)
-        impulses = away_from_cuts(detect(paths[i], start, end, fps_=source_fps),
-                                  infos[i].get('cut_times'), source_fps)
+        source_fps = min(fps, infos[i].get('fps') or fps)
+        jobs.append((p, count, offsets, valid, start, end, i, source_fps))
+    if len(jobs) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        def _run(job):
+            _, _, _, _, start, end, i, source_fps = job
+            return detect(paths[i], start, end, fps_=source_fps)
+        with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as pool:
+            detected_all = list(pool.map(_run, jobs))
+    else:
+        detected_all = [detect(paths[i], start, end, fps_=source_fps) for (_, _, _, _, start, end, i, source_fps) in jobs]
+    for (p, count, offsets, valid, start, end, i, source_fps), raw_imp in zip(jobs, detected_all):
+        impulses = away_from_cuts(raw_imp, infos[i].get('cut_times'), source_fps)
         pairs = []
         for t, strength in impulses:
             if not start < t < end or not np.isfinite(strength) or strength <= 0:
