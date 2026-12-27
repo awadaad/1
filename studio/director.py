@@ -1827,8 +1827,12 @@ class AIDirectorOrchestrator:
             phase = str(slot.get("phase") or "build")
             strength = float(slot.get("strength", 0.5))
             impact = float(slot.get("impact_strength", 0.5))
-            phase_pri = {"drop": 4.0, "climax": 3.0, "outro_loop": 2.2, "cascade": 1.6, "breathe": 1.2}.get(phase, 0.7)
-            motivated = phase in ("drop", "climax", "outro_loop") or (phase == "cascade" and strength >= 0.68)
+            phase_pri = {"drop": 4.0, "climax": 3.0, "outro_loop": 2.2, "cascade": 1.8, "breathe": 1.3, "build": 1.0}.get(phase, 0.7)
+            motivated = (
+                phase in ("drop", "climax", "outro_loop")
+                or (phase in ("cascade", "breathe") and strength >= 0.50)
+                or (phase == "build" and strength >= 0.62)
+            )
             if not motivated:
                 p["transition_in"] = "hard"
                 p["transition_dir"] = None

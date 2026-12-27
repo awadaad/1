@@ -3148,9 +3148,9 @@ PRESETS = {
     "basketball": {"palette": "faded", "shot": 0.55, "rhythm": "bimodal", "echo_n": 3, "flash": 0.55,
                    "glitch": 0.2, "drop_fx": True, "doodle": 0, "fx3d": 0.6, "strip": 1.25, "loop": True,
                    "end_card": False, "action_fast": True},
-    "car": {"palette": "film", "keephue": True, "shot": 0.9, "rhythm": "even", "dutch_n": 2, "detail_slow": True,
-            "emblem": True, "glints": 1.0, "glitch": 0.1, "shake": 0.25, "cards": 0.0, "doodle": 0, "fx3d": 0.3,
-            "aura_n": 0, "eyes_n": 0, "drop_fx": True},
+    "car": {"palette": "dark", "keephue": False, "shot": 0.60, "rhythm": "bimodal", "ramps": 0.65, "trans": 0.35,
+            "dutch_n": 1, "detail_slow": True, "emblem": True, "glints": 0.0, "glitch": 0.08, "shake": 0.25,
+            "cards": 0.0, "doodle": 0, "fx3d": 0.0, "aura_n": 0, "eyes_n": 0, "drop_fx": True},
     "gym": {"palette": "dark", "shot": 0.55, "rhythm": "bimodal", "shake": 0.6, "flash": 0.6, "glow": 0.22,
             "cards": 0.1, "card_words": ["NO DAYS OFF", "DISCIPLINE", "EARN IT", "ONE MORE REP", "OBSESSED"],
             "drop_fx": True, "doodle": 0, "fx3d": 0.5, "aura_n": 2},
@@ -9006,10 +9006,12 @@ def zoom_at(p, t, T):
             z = b + 0.012 + 0.16 * I * back_out(min(1.0, (t - pre) / 0.22), 1.6)
     elif k == "slam":                                    # hits zoomed in on the cut, springs back (damped)
         z = b + 0.03 + 0.26 * I * math.exp(-t * 6.5) * math.cos(t * 9.0)
-    elif k == "push":                                    # slow creep, strong ease in/out (80 % influence)
-        z = b + 0.13 * I * bezier_ease(q, 0.6, 0.0, 0.2, 1.0)
+    elif k == "push":                                    # silky AE graph-editor creep: fast-out gentle settle
+        z = b + 0.14 * I * bezier_ease(q, 0.25, 0.1, 0.25, 1.0)
     elif k == "pull":
-        z = b + 0.15 * I * (1 - bezier_ease(q, 0.6, 0.0, 0.2, 1.0))
+        z = b + 0.15 * I * (1 - bezier_ease(q, 0.25, 0.1, 0.25, 1.0))
+    elif k == "drift":
+        z = b + 0.09 * I * bezier_ease(q, 0.35, 0.0, 0.25, 1.0)
     elif k == "shake":
         z = b + 0.06
     elif k == "crash":                                   # crash zoom into the face: expo rush + small overshoot
@@ -11582,17 +11584,33 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
     momentum.constrain_effects(plan, style)
     counts = timing.frame_counts([p["dur"] for p in plan], FPS)
     enc = pick_encoder()
-    vf = [f"eq=contrast={style['contrast']:.3f}:saturation={1.0 if style.get('looks', True) else style['sat']:.3f}"]
-    if style.get("grade", True) and not style.get("looks", True):   # teal/orange split-tone when looks are off
-        vf.append("colorbalance=rs=-0.05:bs=0.05:rh=0.05:gh=0.01:bh=-0.05")
-    vf.append(f"unsharp=5:5:{style.get('sharpen', 0.55):.2f}:5:5:0.0")
-    if style.get("vignette", True):
-        vf.append("vignette=angle=PI/5.5")
-    if style.get("noise_s") is not None:
-        if style["noise_s"] >= 1:
-            vf.append(f"noise=c0s={int(style['noise_s'])}:c0f=t")
-    elif style.get("grain", 0.5) > 0:
-        vf.append(f"noise=c0s={int(2 + 3 * style.get('grain', 0.5))}:c0f=t")
+    if style.get("looks", True) and style.get("grade", True) and (style.get("color_params") or style.get("grade_look")):
+        # CUDA fx_engine already performs float32 filmic contrast/color grading:
+        # avoid double-applying harsh CPU contrast, over-sharpening, or heavy
+        # grain that causes white speckled artifacts on dark paint and shadows.
+        vf = []
+        _sh = min(0.20, float(style.get("sharpen", 0.20)))
+        if _sh > 0.02:
+            vf.append(f"unsharp=5:5:{_sh:.2f}:5:5:0.0")
+        if style.get("vignette", True):
+            vf.append("vignette=angle=PI/5.8")
+        if style.get("noise_s") is not None:
+            if style["noise_s"] >= 1:
+                vf.append(f"noise=c0s={min(2, int(style['noise_s']))}:c0f=t")
+        elif style.get("grain", 0.5) > 0.35:
+            vf.append("noise=c0s=1:c0f=t")
+    else:
+        vf = [f"eq=contrast={style['contrast']:.3f}:saturation={1.0 if style.get('looks', True) else style['sat']:.3f}"]
+        if style.get("grade", True) and not style.get("looks", True):   # teal/orange split-tone when looks are off
+            vf.append("colorbalance=rs=-0.05:bs=0.05:rh=0.05:gh=0.01:bh=-0.05")
+        vf.append(f"unsharp=5:5:{style.get('sharpen', 0.55):.2f}:5:5:0.0")
+        if style.get("vignette", True):
+            vf.append("vignette=angle=PI/5.5")
+        if style.get("noise_s") is not None:
+            if style["noise_s"] >= 1:
+                vf.append(f"noise=c0s={int(style['noise_s'])}:c0f=t")
+        elif style.get("grain", 0.5) > 0:
+            vf.append(f"noise=c0s={int(2 + 3 * style.get('grain', 0.5))}:c0f=t")
     if ass_name:
         vf.append(f"subtitles={ass_name}" + (":fontsdir=fonts" if fontsdir else ""))
     vf.append("format=nv12" if enc == "h264_qsv" else "format=yuv420p")
@@ -11869,6 +11887,9 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
 
                 def warp(t):
                     motion = camera(p, t, T, pi)
+                    # Subtle 4% overscan on online acquired shots pushes corner channel logos cleanly off-frame
+                    if not p.get("tmpl") and style.get("looks", True) and not fit and not p.get("card") and p.get("base", 1.0) <= 1.01:
+                        motion = (motion[0] * 1.05, motion[1], motion[2], motion[3])
                     matrix = camera_transform(motion, fw, fh, cw0, ch0, cx, cy, p.get("face") and not fit)
                     if anchor_matrices is not None:
                         anchor_matrices.append((t,matrix))
@@ -16871,7 +16892,7 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                     mcache = {}
                     setattr(memo, "_music_cache", mcache)
                 mcache[mkey] = {k: (v.copy() if isinstance(v, (dict, list)) else v) for k, v in music.items()}
-        sound = {"title": Path(music_path).stem, "source": "yours"}
+        sound = {"title": str(o.get("song") or Path(music_path).stem), "source": "yours"}
     elif o.get("automusic", True) and not o.get("original") and not o.get("song") and not o.get("clip_music"):
         music,sound=automatic_music(o,topic,style,ans,insp,L,wd,seed,progress)
     if (named or music_path or o.get("song")) and music is None:
@@ -17108,7 +17129,11 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
         if not plan:
             mode = "montage"
     if mode == "montage":
-        cap = total_src * (1.15 if style["slowmo"] else 0.9)
+        if style.get("_tmpl"):
+            cap = total_src * (1.15 if style["slowmo"] else 0.9)
+        else:
+            # Never loop 24s of scarce clips 8-10x to pad out a 30s edit: keep a tight, zero-repeat cut
+            cap = total_src * (0.90 if total_src < L * 1.05 else (1.15 if style["slowmo"] else 0.9))
         L = clamp(min(L, cap), 3.0, 600)
         if music is not None and L < music["L"] - 0.5 and not style.get("_tmpl") and \
                 not (music.get("user_song") and (o.get("song_from") in ("start", "time") or music.get("start", 0) < 0.05)):
@@ -21010,12 +21035,12 @@ def footage_relevance(e, name):
         score-=4.
     if re.search(r"(?i)\b(song|music|audio|lyrics?|sped ?up|slowed|nightcore)\b",title) and not acquisition.name_in_text(name,first):
         score-=3.
-    if re.search(r"(?i)\b(official (music )?video|music video|live|performance|highlights|best moments|full fight|scene|trailer)\b",title):
+    if re.search(r"(?i)\b(official (music )?video|music video|live|performance|highlights|best moments|full fight|scene|trailer|rolling|night drive|cinematic|exhaust|drift|burnout|acceleration|tunnel)\b",title):
         score+=1.
     elif re.search(r"(?i)\b(interview|freestyle|documentary|press conference)\b",title):
         score+=0.3
-    if re.search(r"(?i)\b(vlog|behind the scenes|shopping|unboxing|podcast|tour diary)\b",title):
-        score-=0.6
+    if re.search(r"(?i)\b(vlog|behind the scenes|shopping|unboxing|podcast|tour diary|walkaround|interior|review|test drive|pov drive|showroom|for sale|dealer)\b",title):
+        score-=0.7
     # For a solo subject request, downrank 2-person collaborations so solo videos
     # rank ahead of co-starred videos where another person gets half the screen time.
     if not re.search(r"(?i)\b(feat\.?|ft\.?|&| x |vs\.?)\b", name or ""):
@@ -21998,13 +22023,15 @@ def gather_footage(name, dest_dir, progress=None, n_videos=8, per_video=3, clip_
         notify(f"Reviewed {len(out)} acquired candidate clips; verified usable {coverage['seconds']:.1f}/{coverage['target_seconds']:.1f}s from {coverage['sources']}/{coverage['target_sources']} source IDs")
         if coverage["met"]:stop_reason="verified usable coverage target reached";break
         if not alive():stop_reason="source restricted access" if YT_BLOCK["bot"] else "acquisition time safety ceiling";break
-        # Fast-exit when identity verification is unavailable (e.g. no face reference
-        # installed): do not burn 10+ minutes widening searches chasing an impossible
-        # verified-seconds target once we already have ample usable clips.
+        # Fast-exit when identity verification is unavailable (e.g. non-human or
+        # no face reference): require multi-video diversity (>= 3 distinct source
+        # videos when possible) so an edit never loops 1 single video 8-10 times.
         if human is not False and ref is None and out:
             acquired_s=sum(float((m_ or {}).get("decoded_duration") or clip_len) for _,m_ in out)
-            if len(out)>=max(4,min(n_videos,6)) or acquired_s>=max(float(target_length)*1.4,24.0):
-                stop_reason="verification unavailable; sufficient candidate clips acquired"
+            unique_vids=len({str((m_ or {}).get("vid") or p_) for p_,m_ in out})
+            need_vids=min(3,max(1,n_videos))
+            if unique_vids>=need_vids and (len(out)>=max(6,min(n_videos*2,9)) or acquired_s>=max(float(target_length)*1.5,36.0)):
+                stop_reason="verification unavailable; sufficient multi-source clips acquired"
                 break
         if not gained and not widened:
             widen()
