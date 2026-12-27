@@ -136,18 +136,18 @@ BLUEPRINTS: dict[str, dict[str, Any]] = {
         "beat_structure": {
             "hook_ratio": 0.14,
             "drop_window": (0.22, 0.40),
-            "cascade_beats": 6,
+            "cascade_beats": 4,
             "cascade_subdivision": 0.5,
             "anticipation_hold_beats": 1.5,
             "breathe_after_cascade": True,
             "outro_loop_beats": 2.0,
         },
         "shot_duration_curve": {
-            "hook": (0.55, 0.95, 1.40),
+            "hook": (0.65, 1.05, 1.45),
             "build": (0.50, 0.80, 1.15),
             "riser": (0.65, 1.00, 1.45),
             "drop": (0.35, 0.55, 0.80),
-            "cascade": (0.18, 0.28, 0.45),
+            "cascade": (0.24, 0.32, 0.44),
             "breathe": (0.75, 1.15, 1.65),
             "climax": (0.30, 0.48, 0.72),
             "outro_loop": (0.55, 0.85, 1.25),
@@ -356,21 +356,21 @@ BLUEPRINTS: dict[str, dict[str, Any]] = {
         "beat_structure": {
             "hook_ratio": 0.12,
             "drop_window": (0.20, 0.36),
-            "cascade_beats": 8,
-            "cascade_subdivision": 0.25,
+            "cascade_beats": 5,
+            "cascade_subdivision": 0.5,
             "anticipation_hold_beats": 1.0,
             "breathe_after_cascade": True,
             "outro_loop_beats": 1.5,
         },
         "shot_duration_curve": {
-            "hook": (0.45, 0.75, 1.15),
+            "hook": (0.55, 0.85, 1.20),
             "build": (0.38, 0.62, 0.95),
             "riser": (0.45, 0.72, 1.05),
-            "drop": (0.22, 0.38, 0.58),
-            "cascade": (0.12, 0.22, 0.38),
+            "drop": (0.26, 0.40, 0.58),
+            "cascade": (0.24, 0.30, 0.44),
             "breathe": (0.65, 0.95, 1.35),
-            "climax": (0.20, 0.35, 0.55),
-            "outro_loop": (0.42, 0.68, 1.00),
+            "climax": (0.26, 0.38, 0.55),
+            "outro_loop": (0.45, 0.70, 1.00),
         },
         "transition_palette": {
             "default": "hard",
@@ -576,7 +576,7 @@ BLUEPRINTS: dict[str, dict[str, Any]] = {
         "beat_structure": {
             "hook_ratio": 0.16,
             "drop_window": (0.26, 0.44),
-            "cascade_beats": 5,
+            "cascade_beats": 4,
             "cascade_subdivision": 0.5,
             "anticipation_hold_beats": 1.5,
             "breathe_after_cascade": True,
@@ -587,7 +587,7 @@ BLUEPRINTS: dict[str, dict[str, Any]] = {
             "build": (0.55, 0.85, 1.25),
             "riser": (0.65, 1.00, 1.45),
             "drop": (0.35, 0.58, 0.88),
-            "cascade": (0.20, 0.34, 0.55),
+            "cascade": (0.26, 0.36, 0.50),
             "breathe": (0.80, 1.25, 1.75),
             "climax": (0.38, 0.62, 0.95),
             "outro_loop": (0.65, 1.00, 1.45),
@@ -686,7 +686,7 @@ BLUEPRINTS: dict[str, dict[str, Any]] = {
         "beat_structure": {
             "hook_ratio": 0.16,
             "drop_window": (0.24, 0.42),
-            "cascade_beats": 5,
+            "cascade_beats": 4,
             "cascade_subdivision": 0.5,
             "anticipation_hold_beats": 1.5,
             "breathe_after_cascade": True,
@@ -697,7 +697,7 @@ BLUEPRINTS: dict[str, dict[str, Any]] = {
             "build": (0.50, 0.78, 1.15),
             "riser": (0.55, 0.90, 1.35),
             "drop": (0.35, 0.55, 0.85),
-            "cascade": (0.20, 0.34, 0.55),
+            "cascade": (0.26, 0.36, 0.50),
             "breathe": (0.85, 1.30, 1.85),
             "climax": (0.35, 0.58, 0.88),
             "outro_loop": (0.75, 1.15, 1.65),
@@ -1353,7 +1353,7 @@ def select_blueprint(
                 scores[name] += max(-0.45, 0.35 - dist / 90.0)
 
         if energy >= 0.78:
-            for k, bonus in (("hard_phonk", 1.25), ("velocity_flow", 1.05), ("sports_hype", 0.85)):
+            for k, bonus in (("hard_phonk", 1.25), ("velocity_flow", 1.05), ("automotive_ramp", 1.05), ("sports_hype", 0.85)):
                 if k in scores:
                     scores[k] += bonus
             if "cinematic_emotional" in scores:
@@ -1421,9 +1421,11 @@ def select_blueprint(
             dna_med = float(raw_med)
     for phase, (mn, tg, mx) in list(bp["shot_duration_curve"].items()):
         scale = hook_scale if phase in ("hook", "build") else tempo_scale
-        s_mn, s_tg, s_mx = mn * scale, tg * scale, mx * scale
+        s_mn = max(0.24, mn * scale)
+        s_tg = max(s_mn, tg * scale)
+        s_mx = max(s_tg, mx * scale)
         if dna_med is not None and phase in ("build", "cascade", "climax"):
-            blended = 0.75 * s_tg + 0.25 * dna_med
+            blended = 0.75 * s_tg + 0.25 * max(0.26, dna_med)
             s_tg = max(s_mn, min(s_mx, blended))
         bp["shot_duration_curve"][phase] = (round(s_mn, 3), round(s_tg, 3), round(s_mx, 3))
 
@@ -1437,7 +1439,7 @@ def select_blueprint(
         if bp["beat_structure"]["cascade_subdivision"] == 0.25:
             bp["beat_structure"]["cascade_subdivision"] = 0.5
     elif drop_sharpness >= 0.80 and energy >= 0.75 and bp["beat_structure"]["cascade_beats"] > 0:
-        bp["beat_structure"]["cascade_beats"] = min(8, bp["beat_structure"]["cascade_beats"] + 1)
+        bp["beat_structure"]["cascade_beats"] = min(5, bp["beat_structure"]["cascade_beats"] + 1)
 
     if dark_brief and bp["id"] not in ("dark_aura", "hard_phonk"):
         bp["color_grade"]["look"] = "crimson_noir" if energy >= 0.65 else "dark_teal_orange"
@@ -1605,7 +1607,7 @@ def _assign_phases(
     if drop_sharpness < 0.30 or vocal_ratio > 0.65:
         cascade_beats = max(0, cascade_beats - 2)
     elif drop_sharpness >= 0.82 and cascade_beats > 0:
-        cascade_beats = min(8, cascade_beats + 1)
+        cascade_beats = min(5, cascade_beats + 1)
 
     breathe_after = bool(bs.get("breathe_after_cascade", True)) or vocal_ratio > 0.45
 
@@ -2948,16 +2950,40 @@ def synthesize_custom_style(
     )
     bp = copy.deepcopy(prior_bp)
 
-    # Start continuous genome from prior scaffold, then continuously deform with real signals
-    contrast = round(float(bp["color_grade"]["contrast"]) - 1.0, 3)
+    # Start continuous genome from prior scaffold with real calibrated cinema
+    # split-toning (never neutral [0,0,0] raw footage) then continuously deform.
+    _LOOK_BASE_SPLIT: dict[str, tuple[float, float, float, list[float], list[float], list[float]]] = {
+        "dark_teal_orange": (1.05, 0.012, 0.35, [0.048, 0.020, -0.034], [-0.006, 0.002, 0.010], [-0.040, 0.014, 0.046]),
+        "dark_aura":        (1.04, 0.012, 0.32, [0.046, 0.016, -0.026], [0.008, 0.002, -0.006], [-0.024, 0.010, 0.034]),
+        "crimson_noir":     (1.10, 0.008, 0.32, [0.014, -0.006, 0.028], [-0.010, -0.008, 0.024], [-0.028, -0.012, 0.052]),
+        "cold_steel":       (1.02, 0.010, 0.30, [0.052, 0.018, -0.028], [0.018, 0.006, -0.012], [0.022, 0.012, -0.006]),
+        "film_warm":        (0.98, 0.022, 0.40, [-0.008, 0.006, 0.018], [-0.012, 0.008, 0.020], [-0.036, 0.016, 0.042]),
+        "clean_vivid":      (1.01, 0.008, 0.30, [0.026, 0.010, -0.016], [0.000, 0.004, 0.004], [-0.022, 0.010, 0.026]),
+        "high_contrast_bw": (1.04, 0.006, 0.30, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+    }
+    _explicit_bw_brief = bool(re.search(r"\b(?:bw|b&w|black\s+and\s+white|monochrome|noir)\b", str(brief or ""), flags=re.IGNORECASE))
+    _seed_look = bp["color_grade"]["look"]
+    if _seed_look == "high_contrast_bw" and not _explicit_bw_brief:
+        # Never turn a color edit into monochrome grayscale unless explicitly asked or measured B&W refs demand it
+        _seed_look = "cold_steel" if str(category or "").strip().casefold() == "car" else "dark_teal_orange"
+        bp["color_grade"]["look"] = _seed_look
+        bp["color_grade"]["saturation"] = max(0.94, float(bp["color_grade"].get("saturation", 0.94)))
+    if bp["id"] == "automotive_ramp" and _seed_look == "clean_vivid":
+        _seed_look = "cold_steel" if mood in ("dark", "aggressive", "intense") else "dark_teal_orange"
+    elif bp["id"] in ("velocity_flow", "sports_hype") and _seed_look == "clean_vivid":
+        _seed_look = "dark_teal_orange"
+    _g0, _sl0, _hr0, _sb0, _mb0, _hb0 = _LOOK_BASE_SPLIT.get(
+        _seed_look, (1.02, 0.012, 0.30, [0.030, 0.012, -0.018], [0.0, 0.0, 0.0], [-0.024, 0.010, 0.028])
+    )
+    contrast = round(max(0.18, float(bp["color_grade"]["contrast"]) - 1.0 + 0.10), 3)
     saturation = float(bp["color_grade"]["saturation"])
-    gamma = 1.0
-    shadow_lift = 0.02
-    highlight_rolloff = 0.25
-    shadows_bgr = [0.0, 0.0, 0.0]
-    midtones_bgr = [0.0, 0.0, 0.0]
-    highlights_bgr = [0.0, 0.0, 0.0]
-    bw_prob = 0.85 if bp["color_grade"]["look"] == "high_contrast_bw" else 0.0
+    gamma = float(_g0)
+    shadow_lift = float(_sl0)
+    highlight_rolloff = float(_hr0)
+    shadows_bgr = list(_sb0)
+    midtones_bgr = list(_mb0)
+    highlights_bgr = list(_hb0)
+    bw_prob = 0.85 if (_seed_look == "high_contrast_bw" and _explicit_bw_brief) else 0.0
     halation = 0.0 if no_glow else float(bp["color_grade"]["halation"])
     vignette = float(bp["color_grade"]["vignette"])
     grain = float(bp["color_grade"]["grain"])
@@ -3191,28 +3217,36 @@ def synthesize_custom_style(
     base_unit = beat_period * tempo_bias * (1.28 - 0.52 * energy)
     if ref_vals["shot_main"] is not None:
         base_unit = 0.35 * base_unit + 0.65 * ref_vals["shot_main"]
-    base_unit = max(0.24, min(2.40, base_unit))
+    base_unit = max(0.32, min(2.40, base_unit))
 
-    intro_target = ref_vals["shot_intro"] if ref_vals["shot_intro"] is not None else base_unit * (1.55 if has_quiet_intro else 1.32)
-    intro_target = max(0.45, min(3.20, intro_target))
-    drop_target = ref_vals["shot_drop"] if ref_vals["shot_drop"] is not None else base_unit * max(0.42, 0.78 - 0.32 * drop_sharp)
-    drop_target = max(0.18, min(2.00, drop_target))
-    cascade_target = max(0.14, min(1.40, drop_target * (0.62 if drop_sharp >= 0.55 else 0.85)))
+    drop_target = ref_vals["shot_drop"] if ref_vals["shot_drop"] is not None else base_unit * max(0.50, 0.80 - 0.28 * drop_sharp)
+    drop_target = max(0.28, min(2.00, drop_target))
+    intro_target = ref_vals["shot_intro"] if ref_vals["shot_intro"] is not None else max(drop_target * 1.65, base_unit * (1.60 if has_quiet_intro else 1.40))
+    intro_target = max(max(0.65, drop_target * 1.50), min(3.20, intro_target))
+    cascade_target = max(0.26, min(1.40, drop_target * (0.72 if drop_sharp >= 0.55 else 0.88)))
     breathe_target = max(intro_target * 0.92, min(3.00, (ref_vals["hold_max"] * 0.75) if ref_vals["hold_max"] else base_unit * 1.65))
 
-    def _band(tg: float, lo_f: float = 0.68, hi_f: float = 1.42) -> tuple[float, float, float]:
-        return (round(max(0.12, tg * lo_f), 3), round(tg, 3), round(max(0.20, tg * hi_f), 3))
+    def _band(tg: float, lo_f: float = 0.72, hi_f: float = 1.40) -> tuple[float, float, float]:
+        lo = max(0.24, tg * lo_f)
+        mid = max(lo, tg)
+        hi = max(mid, tg * hi_f)
+        return (round(lo, 3), round(mid, 3), round(hi, 3))
 
     shot_duration_curve = {
         "hook": _band(intro_target),
         "build": _band(base_unit),
         "riser": _band(base_unit * 1.15),
         "drop": _band(drop_target),
-        "cascade": _band(cascade_target, 0.60, 1.45),
+        "cascade": _band(cascade_target, 0.78, 1.38),
         "breathe": _band(breathe_target),
         "climax": _band(drop_target * 1.08),
         "outro_loop": _band(intro_target * 0.92),
     }
+
+    if bp["beat_structure"].get("cascade_beats", 0) > 5:
+        bp["beat_structure"]["cascade_beats"] = 5
+    if bp["beat_structure"].get("cascade_subdivision") is not None:
+        bp["beat_structure"]["cascade_subdivision"] = max(0.5, float(bp["beat_structure"]["cascade_subdivision"]))
 
     # Continuous transition_weights (clean_cut_ratio + motivated FX distribution)
     fx_budget = round(1.0 - clean_cut_ratio, 3)

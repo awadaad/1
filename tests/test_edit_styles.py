@@ -435,10 +435,86 @@ class ProDirectorAndMomentumUpgradeTests(unittest.TestCase):
         self.assertIn(2.0, h_cuts)
         self.assertIn(6.0, h_cuts)
         self.assertIsNotNone(audit["anticipation_hold"])
-        # Cascade micro-cuts inside [2.0, 5.0] survived contrast holding
-        cascade_before = [t for t in v_cuts if 2.0 <= t <= 5.0]
+        # Cascade cuts inside [drop_t, drop_t + cascade_beats * period] survived contrast holding
+        cascade_end = 2.0 + vel_bp["beat_structure"]["cascade_beats"] * 0.5
+        cascade_before = [t for t in v_cuts if 2.0 <= t <= cascade_end]
         for t in cascade_before:
             self.assertIn(t, h_cuts)
+
+    def test_drop_cascade_prevents_micro_blips_at_148_bpm(self):
+        # Exact rsq8_v4 scenario: 148 BPM (period=0.405s), drop at 6.0s
+        period = 60.0 / 148.0  # 0.4054s
+        auto_bp = edit_styles.get_blueprint("automotive_ramp")
+
+        # Case A: Existing 1-beat cuts (already 0.405s apart) must NOT be split into 0.12s-0.20s micro-blips
+        cuts_1beat = [round(i * period, 4) for i in range(25)]
+        drop_t = cuts_1beat[14]  # ~5.676s
+        strengths_1 = [0.6] * (len(cuts_1beat) - 1)
+        strengths_1[14] = 1.0
+        events = [(drop_t + 0.13, 0.95), (drop_t + 0.21, 0.92), (drop_t + 0.54, 0.90)]
+        c1, s1 = momentum.build_drop_cascade(
+            cuts_1beat, strengths_1, drop_t=drop_t, period=period,
+            blueprint=auto_bp, duration=cuts_1beat[-1], fps=60, events=events,
+        )
+        self.assertEqual(len(s1), len(c1) - 1)
+        post_durs_1 = [b - a for a, b in zip(c1, c1[1:]) if a >= drop_t - 1e-6]
+        self.assertTrue(all(d >= 0.24 - 1e-6 for d in post_durs_1), post_durs_1)
+
+        # Case B: 2-beat gaps (0.81s) after drop split cleanly into readable 0.26s-0.44s cascade cuts (capped <= 5 added)
+        cuts_2beat = [round(i * 2 * period, 4) for i in range(13)]
+        drop_t2 = cuts_2beat[5]  # ~4.054s
+        strengths_2 = [0.6] * (len(cuts_2beat) - 1)
+        strengths_2[5] = 1.0
+        c2, s2 = momentum.build_drop_cascade(
+            cuts_2beat, strengths_2, drop_t=drop_t2, period=period,
+            blueprint=auto_bp, duration=cuts_2beat[-1], fps=60,
+        )
+        added_count = len(c2) - len(cuts_2beat)
+        self.assertGreaterEqual(added_count, 2)
+        self.assertLessEqual(added_count, 5)
+        cascade_durs_2 = [b - a for a, b in zip(c2, c2[1:]) if a >= drop_t2 - 1e-6 and b <= drop_t2 + 4 * period + 0.02]
+        self.assertGreaterEqual(len(cascade_durs_2), 4)
+        self.assertTrue(all(0.24 - 1e-6 <= d <= 0.44 + 1e-3 for d in cascade_durs_2), cascade_durs_2)
+
+        # Case C: Explicit 1/4-beat on slow 72 BPM track (0.25*0.833=0.208s >= 0.20s) still never < 0.20s
+        slow_period = 60.0 / 72.0
+        slow_cuts = [round(i * slow_period, 4) for i in range(12)]
+        slow_bp = {"beat_structure": {"cascade_beats": 3, "cascade_subdivision": 0.25}}
+        c3, _ = momentum.build_drop_cascade(
+            slow_cuts, [0.5] * (len(slow_cuts) - 1), drop_t=slow_cuts[4], period=slow_period,
+            blueprint=slow_bp, duration=slow_cuts[-1], fps=60,
+        )
+        slow_durs = [b - a for a, b in zip(c3, c3[1:]) if a >= slow_cuts[4] - 1e-6]
+        self.assertTrue(all(d >= 0.20 - 1e-6 for d in slow_durs), slow_durs)
+
+    def test_archetype_and_custom_cascade_curves_readable_with_intro_contrast(self):
+        for name in ("automotive_ramp", "velocity_flow", "dark_aura", "hard_phonk", "sports_hype"):
+            bp = edit_styles.get_blueprint(name)
+            bs = bp["beat_structure"]
+            self.assertGreaterEqual(bs["cascade_beats"], 3, name)
+            self.assertLessEqual(bs["cascade_beats"], 5, name)
+            self.assertGreaterEqual(bs["cascade_subdivision"], 0.5, name)
+            for phase, (lo, tg, hi) in bp["shot_duration_curve"].items():
+                self.assertGreaterEqual(lo, 0.24, f"{name}.{phase}")
+            intro_vs_drop = bp["shot_duration_curve"]["hook"][1] / bp["shot_duration_curve"]["drop"][1]
+            self.assertGreaterEqual(intro_vs_drop, 1.5, name)
+
+            # Fast 148 BPM dynamic scaling also preserves >= 0.24s floor and <= 5 cascade_beats
+            fast_bp = edit_styles.select_blueprint("Audi RSQ8", "car", "", music_energy=0.88, bpm=148.0, explicit_preset=name)
+            self.assertLessEqual(fast_bp["beat_structure"]["cascade_beats"], 5)
+            for phase, (lo, tg, hi) in fast_bp["shot_duration_curve"].items():
+                self.assertGreaterEqual(lo, 0.24, f"fast.{name}.{phase}")
+
+        custom = edit_styles.synthesize_custom_style(
+            "Audi RSQ8 Black", "car", "dark automotive ramp",
+            song_vibe={"bpm": 148.0, "energy": 0.90, "drop_sharpness": 0.92, "mood": "aggressive"},
+        )
+        for phase, (lo, tg, hi) in custom["shot_duration_curve"].items():
+            self.assertGreaterEqual(lo, 0.24, f"custom.{phase}")
+        self.assertGreaterEqual(
+            custom["shot_duration_curve"]["hook"][1] / custom["shot_duration_curve"]["drop"][1],
+            1.5,
+        )
 
     def test_parse_style_cues_and_moment_bias_extensions(self):
         subj, opts = momentum.parse_style_cues("Porsche GT3 car edit no flashes")

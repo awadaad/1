@@ -879,6 +879,44 @@ def resolve_automatic_soundtrack(
             avoid_songs=avoid or (),
             limit=6,
         )
+        # Filter out SEO tag spam masquerading as a song title
+        _spam_re = re.compile(
+            r"(?i)(?:^\s*[,;]|,.*,|\b(?:review|walkaround|interior|exterior|mansory|supersuv|"
+            r"unboxing|subscribe|http|www\.|compilation|audi [rsq]+\d|bmw m\d|porsche \d)\b)"
+        )
+        ranked_trending = [
+            c for c in ranked_trending
+            if isinstance(c.get("title"), str)
+            and 3 <= len(c["title"].strip(" ,.-")) <= 68
+            and c["title"].count(",") < 2
+            and not _spam_re.search(c["title"])
+        ]
+        # When live online search (ytdlp_prefix supplied, no test mock) finds no clean
+        # song tags on scraped edits, audition curated real viral edit audio for this category
+        # instead of falling back to synthetic procedural beats or review audio.
+        if not ranked_trending and fetch_trending_fn is None and ytdlp_prefix:
+            _cat_key = str(category or "other").strip().casefold()
+            _cat_tracks = {
+                "car": ["KSLV Noh Disaster slowed", "DVRST Close Eyes slowed", "INTERWORLD METAMORPHOSIS"],
+                "rap": ["Central Cee Sprinter instrumental", "Playboi Carti Sky slowed", "Yeat Flawless instrumental"],
+                "drill": ["Central Cee Doja instrumental", "Pop Smoke Dior instrumental"],
+                "football": ["INTERWORLD METAMORPHOSIS", "Kordhell Murder In My Mind"],
+                "basketball": ["Travis Scott FEIN instrumental", "INTERWORLD METAMORPHOSIS"],
+                "gym": ["Kordhell Murder In My Mind", "DVRST Close Eyes"],
+                "cinematic": ["Hans Zimmer Interstellar Cornfield Chase", "M83 Solitude Felsmann Tiley"],
+            }.get(_cat_key, ["DVRST Close Eyes", "INTERWORLD METAMORPHOSIS"])
+            _avoid_norm = {str(x).casefold() for x in (avoid or ())}
+            ranked_trending = [
+                {
+                    "title": t,
+                    "platforms": ["youtube"],
+                    "uses": 1,
+                    "engagement": 1.0,
+                    "reason": f"viral {_cat_key} edit track",
+                    "source_url": None,
+                }
+                for t in _cat_tracks if t.casefold() not in _avoid_norm
+            ][:2]
         top_candidates = ranked_trending[:4]
         if top_candidates:
             if progress:

@@ -434,8 +434,8 @@ COLOR_GRADES: dict[str, dict] = {
         "halation_threshold": 0.78,
         "halation_radius": 14.0,
         "halation_tint_bgr": (0.55, 0.80, 1.00),
-        "vignette_strength": 0.32,
-        "grain_strength": 0.016,
+        "vignette_strength": 0.18,
+        "grain_strength": 0.006,
     },
     "crimson_noir": {
         "contrast": 0.56,
@@ -447,46 +447,46 @@ COLOR_GRADES: dict[str, dict] = {
         "midtones_bgr": (-0.012, -0.010, 0.026),
         "highlights_bgr": (-0.030, -0.014, 0.058),
         "bw": False,
-        "halation_strength": 0.30,
-        "halation_threshold": 0.72,
-        "halation_radius": 16.0,
+        "halation_strength": 0.24,
+        "halation_threshold": 0.74,
+        "halation_radius": 14.0,
         "halation_tint_bgr": (0.35, 0.45, 1.00),
-        "vignette_strength": 0.42,
-        "grain_strength": 0.020,
+        "vignette_strength": 0.22,
+        "grain_strength": 0.007,
     },
     "cold_steel": {
-        "contrast": 0.38,
-        "saturation": 0.78,
-        "gamma": 1.02,
-        "shadow_lift": 0.010,
-        "highlight_rolloff": 0.28,
-        "shadows_bgr": (0.052, 0.018, -0.028),
-        "midtones_bgr": (0.020, 0.008, -0.014),
-        "highlights_bgr": (0.024, 0.014, -0.006),
+        "contrast": 0.44,
+        "saturation": 0.94,
+        "gamma": 1.04,
+        "shadow_lift": 0.008,
+        "highlight_rolloff": 0.30,
+        "shadows_bgr": (0.048, 0.016, -0.024),
+        "midtones_bgr": (0.016, 0.006, -0.010),
+        "highlights_bgr": (0.020, 0.012, -0.004),
         "bw": False,
-        "halation_strength": 0.16,
-        "halation_threshold": 0.82,
+        "halation_strength": 0.20,
+        "halation_threshold": 0.78,
         "halation_radius": 12.0,
-        "halation_tint_bgr": (1.00, 0.92, 0.82),
-        "vignette_strength": 0.26,
-        "grain_strength": 0.014,
+        "halation_tint_bgr": (1.00, 0.92, 0.84),
+        "vignette_strength": 0.16,
+        "grain_strength": 0.005,
     },
     "film_warm": {
-        "contrast": 0.26,
-        "saturation": 1.06,
-        "gamma": 0.98,
-        "shadow_lift": 0.024,
-        "highlight_rolloff": 0.42,
-        "shadows_bgr": (-0.010, 0.006, 0.018),
-        "midtones_bgr": (-0.014, 0.008, 0.022),
-        "highlights_bgr": (-0.038, 0.018, 0.044),
+        "contrast": 0.28,
+        "saturation": 1.08,
+        "gamma": 0.99,
+        "shadow_lift": 0.014,
+        "highlight_rolloff": 0.36,
+        "shadows_bgr": (-0.008, 0.006, 0.016),
+        "midtones_bgr": (-0.010, 0.006, 0.018),
+        "highlights_bgr": (-0.032, 0.016, 0.038),
         "bw": False,
-        "halation_strength": 0.32,
+        "halation_strength": 0.24,
         "halation_threshold": 0.74,
         "halation_radius": 18.0,
         "halation_tint_bgr": (0.48, 0.76, 1.00),
-        "vignette_strength": 0.22,
-        "grain_strength": 0.022,
+        "vignette_strength": 0.14,
+        "grain_strength": 0.007,
     },
     "high_contrast_bw": {
         "contrast": 0.68,
@@ -498,12 +498,12 @@ COLOR_GRADES: dict[str, dict] = {
         "midtones_bgr": (0.0, 0.0, 0.0),
         "highlights_bgr": (0.0, 0.0, 0.0),
         "bw": True,
-        "halation_strength": 0.18,
+        "halation_strength": 0.16,
         "halation_threshold": 0.80,
-        "halation_radius": 13.0,
+        "halation_radius": 12.0,
         "halation_tint_bgr": (1.0, 1.0, 1.0),
-        "vignette_strength": 0.35,
-        "grain_strength": 0.024,
+        "vignette_strength": 0.20,
+        "grain_strength": 0.008,
     },
     "clean_vivid": {
         "contrast": 0.24,
@@ -515,29 +515,29 @@ COLOR_GRADES: dict[str, dict] = {
         "midtones_bgr": (0.0, 0.004, 0.004),
         "highlights_bgr": (-0.010, 0.004, 0.012),
         "bw": False,
-        "halation_strength": 0.12,
+        "halation_strength": 0.10,
         "halation_threshold": 0.84,
-        "halation_radius": 11.0,
+        "halation_radius": 10.0,
         "halation_tint_bgr": (0.88, 0.94, 1.00),
-        "vignette_strength": 0.14,
-        "grain_strength": 0.008,
+        "vignette_strength": 0.10,
+        "grain_strength": 0.004,
     },
     "dark_aura": {
-        "contrast": 0.50,
-        "saturation": 0.88,
-        "gamma": 1.14,
-        "shadow_lift": 0.010,
+        "contrast": 0.52,
+        "saturation": 0.96,
+        "gamma": 1.08,
+        "shadow_lift": 0.008,
         "highlight_rolloff": 0.34,
-        "shadows_bgr": (0.044, 0.008, 0.006),
-        "midtones_bgr": (0.014, 0.0, 0.008),
-        "highlights_bgr": (0.018, 0.016, 0.032),
+        "shadows_bgr": (0.042, 0.008, 0.006),
+        "midtones_bgr": (0.012, 0.0, 0.006),
+        "highlights_bgr": (0.016, 0.014, 0.028),
         "bw": False,
-        "halation_strength": 0.34,
-        "halation_threshold": 0.72,
-        "halation_radius": 17.0,
+        "halation_strength": 0.28,
+        "halation_threshold": 0.75,
+        "halation_radius": 14.0,
         "halation_tint_bgr": (0.95, 0.88, 1.00),
-        "vignette_strength": 0.40,
-        "grain_strength": 0.018,
+        "vignette_strength": 0.20,
+        "grain_strength": 0.006,
     },
     "neutral": {
         "contrast": 0.0,
@@ -801,17 +801,17 @@ def blend_transition(
     if k in ("zoom_in", "zoom_out"):
         u, vel = _whip_ease(p)
         # Crossfade concentrated smoothly around the midpoint while motion carries across
-        mix = float(max(0.0, min(1.0, (p - 0.25) / 0.50)))
+        mix = float(max(0.0, min(1.0, (p - 0.22) / 0.52)))
         mix = mix * mix * (3.0 - 2.0 * mix)
         cx_px, cy_px = (w - 1) * 0.5, (h - 1) * 0.5
         if k == "zoom_in":
-            # Outgoing A accelerates forward (1.0 -> 1.85), incoming B settles forward (0.68 -> 1.0)
-            za = 1.0 + 0.85 * s * (p ** 1.8)
-            zb = max(0.62, 1.0 - 0.36 * s * ((1.0 - p) ** 1.8))
+            # Outgoing A accelerates forward (1.0 -> 1.92), incoming B settles forward (0.62 -> 1.0)
+            za = 1.0 + 0.92 * s * (p ** 1.75)
+            zb = max(0.60, 1.0 - 0.38 * s * ((1.0 - p) ** 1.75))
         else:
-            # Outgoing A pulls back (1.0 -> 0.65), incoming B pulls back from tight (1.85 -> 1.0)
-            za = max(0.62, 1.0 - 0.36 * s * (p ** 1.8))
-            zb = 1.0 + 0.85 * s * ((1.0 - p) ** 1.8)
+            # Outgoing A pulls back (1.0 -> 0.62), incoming B pulls back from tight (1.92 -> 1.0)
+            za = max(0.60, 1.0 - 0.38 * s * (p ** 1.75))
+            zb = 1.0 + 0.92 * s * ((1.0 - p) ** 1.75)
 
         Ma = np.array([[za, 0.0, cx_px * (1.0 - za)], [0.0, za, cy_px * (1.0 - za)]], dtype=np.float32)
         Mb = np.array([[zb, 0.0, cx_px * (1.0 - zb)], [0.0, zb, cy_px * (1.0 - zb)]], dtype=np.float32)
@@ -820,16 +820,20 @@ def blend_transition(
             ta = proc.warp_affine(proc.to_tensor(a), Ma, (w, h), border="reflect")
             tb = proc.warp_affine(proc.to_tensor(b), Mb, (w, h), border="reflect")
             cur = proc.blend(ta, tb, mix)
-            rad = min(0.28, 0.18 * vel * s)
+            rad = min(0.30, 0.22 * vel * s)
             if rad >= 0.008:
                 cur = proc.radial_zoom_blur(cur, rad, samples=7)
+            if vel * s > 0.42:
+                cur = proc.chromatic_aberration(cur, min(0.007, 0.0045 * vel * s))
             return proc.from_tensor(cur, single=True)
         wa = proc.warp_affine(a, Ma, (w, h), border="reflect")
         wb = proc.warp_affine(b, Mb, (w, h), border="reflect")
         cur = proc.blend(wa, wb, mix)
-        rad = min(0.28, 0.18 * vel * s)
+        rad = min(0.30, 0.22 * vel * s)
         if rad >= 0.008:
             cur = proc.radial_zoom_blur(cur, rad, samples=7)
+        if vel * s > 0.42:
+            cur = proc.chromatic_aberration(cur, min(0.007, 0.0045 * vel * s))
         return cur
 
     return b.copy()

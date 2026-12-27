@@ -634,6 +634,8 @@ def frame_rms_db(a, sr, step=STEP):
 
 # ----------------------------------------------------------------------------- video analysis
 _FACE = {}
+_DNN_LOCAL = threading.local()
+_DNN_LOCK = threading.Lock()
 
 
 def _bundled_vision_file(filename):
@@ -657,20 +659,28 @@ def face_detector(w, h, *, download=True):
         return None
     model = _bundled_vision_file("yunet.onnx") or (CACHE / "yunet.onnx")
     if download and not model.exists():
-        try:
-            import requests
-            r = fetch_asset("yunet", timeout=60)
-            if r.ok and len(r.content) > 10000:
-                model.write_bytes(r.content)
-        except Exception as e:
-            log("face model download failed:", e)
+        with _DNN_LOCK:
+            if not model.exists():
+                try:
+                    import requests
+                    r = fetch_asset("yunet", timeout=60)
+                    if r.ok and len(r.content) > 10000:
+                        model.write_bytes(r.content)
+                except Exception as e:
+                    log("face model download failed:", e)
     if not model.exists():
         return None
     try:
+        # cv2.FaceDetectorYN wraps a mutable C++ cv::dnn::Net that is NOT thread-safe:
+        # keep one instance per thread per (w, h) so parallel clip analysis never corrupts detections.
+        tface = getattr(_DNN_LOCAL, "face", None)
+        if tface is None:
+            tface = {}
+            _DNN_LOCAL.face = tface
         key = (w, h)
-        if key not in _FACE:
-            _FACE[key] = cv2.FaceDetectorYN.create(str(model), "", (w, h), 0.7, 0.3, 50)
-        return _FACE[key]
+        if key not in tface:
+            tface[key] = cv2.FaceDetectorYN.create(str(model), "", (w, h), 0.7, 0.3, 50)
+        return tface[key]
     except Exception as e:
         log("face detector unavailable:", e)
         return None
@@ -741,43 +751,55 @@ def set_face_thresholds(kind):
 
 def face_recognizer():
     """Face fingerprints: ArcFace (best, downloaded once and run with onnxruntime) or OpenCV SFace (small, local)
-    as the fallback. EDITOR_FACE=sface forces SFace."""
-    if "rec" in _REC:
-        return _REC["rec"]
-    _REC["rec"] = None
-    if os.environ.get("EDITOR_FACE", "").lower() != "sface":
+    as the fallback. EDITOR_FACE=sface forces SFace. Thread-local for OpenCV SFace so parallel analysis never races."""
+    if getattr(_DNN_LOCAL, "rec_init", False):
+        return _DNN_LOCAL.rec
+    with _DNN_LOCK:
+        if "kind" not in _REC:
+            _REC["kind"] = None
+            _REC["arc"] = None
+            _REC["sface_model"] = None
+            if os.environ.get("EDITOR_FACE", "").lower() != "sface":
+                try:
+                    ort_ = ensure_pkg("onnxruntime", ORT_GPU_PIN)
+                    if ort_ is None:                              # no GPU build for this Python: the CPU one
+                        _PKG.pop("onnxruntime", None)
+                        ort_ = ensure_pkg("onnxruntime", "onnxruntime")
+                    if ort_ is not None:
+                        m_ = _arcface_model()
+                        if m_ is not None:
+                            _REC["arc"] = ArcFaceRec(m_)
+                            _REC["kind"] = "arcface"
+                            set_face_thresholds("arcface")
+                            log("face recognition: ArcFace (buffalo_l w600k_r50)")
+                except Exception as e:
+                    log("ArcFace unavailable, using SFace:", e)
+            if _REC["kind"] != "arcface":
+                set_face_thresholds("sface")
+                if cv2 is not None and hasattr(cv2, "FaceRecognizerSF"):
+                    model = _bundled_vision_file("sface.onnx") or (CACHE / "sface.onnx")
+                    if not model.exists():
+                        try:
+                            import requests
+                            r = fetch_asset("sface", timeout=90)
+                            if r.ok and len(r.content) > 100000:
+                                model.write_bytes(r.content)
+                        except Exception as e:
+                            log("face recognition model download failed:", e)
+                    if model.exists():
+                        _REC["kind"] = "sface"
+                        _REC["sface_model"] = str(model)
+    rec = None
+    if _REC.get("kind") == "arcface":
+        rec = _REC.get("arc")
+    elif _REC.get("kind") == "sface" and _REC.get("sface_model"):
         try:
-            ort_ = ensure_pkg("onnxruntime", ORT_GPU_PIN)
-            if ort_ is None:                              # no GPU build for this Python: the CPU one
-                _PKG.pop("onnxruntime", None)
-                ort_ = ensure_pkg("onnxruntime", "onnxruntime")
-            if ort_ is not None:
-                m_ = _arcface_model()
-                if m_ is not None:
-                    _REC["rec"] = ArcFaceRec(m_)
-                    set_face_thresholds("arcface")
-                    log("face recognition: ArcFace (buffalo_l w600k_r50)")
-                    return _REC["rec"]
-        except Exception as e:
-            log("ArcFace unavailable, using SFace:", e)
-    set_face_thresholds("sface")
-    if cv2 is None or not hasattr(cv2, "FaceRecognizerSF"):
-        return None
-    model = _bundled_vision_file("sface.onnx") or (CACHE / "sface.onnx")
-    if not model.exists():
-        try:
-            import requests
-            r = fetch_asset("sface", timeout=90)
-            if r.ok and len(r.content) > 100000:
-                model.write_bytes(r.content)
-        except Exception as e:
-            log("face recognition model download failed:", e)
-    if model.exists():
-        try:
-            _REC["rec"] = cv2.FaceRecognizerSF.create(str(model), "")
+            rec = cv2.FaceRecognizerSF.create(_REC["sface_model"], "")
         except Exception as e:
             log("face recognition unavailable:", e)
-    return _REC["rec"]
+    _DNN_LOCAL.rec = rec
+    _DNN_LOCAL.rec_init = True
+    return rec
 
 
 FACES_DIR = CACHE / "faces"
@@ -1116,21 +1138,25 @@ def judge_tracks(ans, ident):
             c = np.mean([o[1] for o in tr["obs"]], 0)
             # identity strength: CONFIRMED = a strong match, or a consistent one over several frames;
             # PROBABLE = matches, but not enough evidence for an artist edit
-            conf_ = lab == "main" and ((n >= 5 and med >= ID_MATCH + 0.04) or (top >= ID_SURE and n >= 2) or
-                                       (n == 1 and sims[0] >= ID_SURE + 0.08))
+            conf_ = lab == "main" and (
+                (n >= 3 and med >= ID_MATCH + 0.04 and top >= ID_MATCH + 0.06)
+                or (top >= ID_SURE and n >= 2)
+                or (n == 1 and sims[0] >= ID_SURE + 0.08)
+            )
             tr["osims"] = [_gallery_sim(G, o[1]) for o in tr["obs"]]
             tr.update(lab=lab, top=top, n=n, med=med, cent=c / (np.linalg.norm(c) + 1e-9),
                       ident=("confirmed" if conf_ else "probable") if lab == "main" else
                       ("rejected" if lab == "other" else "unverified"))
         others = [t for t in all_tr if t["lab"] == "other" and t["n"] >= 3]
         for tr in all_tr:                                # look-alike guard on borderline matches
-            if tr["lab"] == "main" and tr["top"] < ID_SURE + 0.03 and others:
-                if max(float(tr["cent"] @ o["cent"]) for o in others) > tr["top"]:
+            rel_others = [o for o in others if o is not tr and (o["si"] == tr["si"] or o["top"] < ID_OTHER - 0.06)]
+            if tr["lab"] == "main" and tr["top"] < ID_SURE + 0.03 and rel_others:
+                if max(float(tr["cent"] @ o["cent"]) for o in rel_others) > tr["top"]:
                     tr["lab"] = "unsure"
             # negative-gallery margin: a CONFIRMED track must be clearly closer to the person than to anybody
             # else seen in this footage (collaborators, hype men, look-alikes standing next to them)
-            if tr.get("ident") == "confirmed" and others:
-                neg = max(float(tr["cent"] @ o["cent"]) for o in others if o is not tr)
+            if tr.get("ident") == "confirmed" and rel_others:
+                neg = max(float(tr["cent"] @ o["cent"]) for o in rel_others)
                 if tr["top"] - neg < 0.08:
                     tr["ident"] = "probable"
         if rnd == 0:                                     # learn more looks of the person from confident tracks
@@ -1230,7 +1256,7 @@ def mark_tracks(ans, all_tr):
             os_ = tr.get("osims") or [1.0] * len(tr["obs"])
             for o, sm_ in zip(tr["obs"], os_):
                 k_ = min(an["n"] - 1, o[0])
-                dst,rad=("main",2) if sm_>=ID_OTHER else ("other",1)
+                dst,rad=("main",1) if sm_>=ID_OTHER else ("other",1)
                 bounded=_source_observation_bins(an,(k_+.5)*STEP,max(0,k_-rad),min(an["n"],k_+rad+1))
                 if bounded is not None:
                     an[dst][bounded[0]:bounded[1]]=1.
@@ -1258,8 +1284,8 @@ def mark_tracks(ans, all_tr):
                 while j < an["n"] and m[j] > 0:
                     j += 1
                 k = j
-                while k < min(an["n"], j + 6) and m[k] == 0 and an["other"][k] == 0 and \
-                        (k >= len(scene) or scene[k] == 0):
+                while k < min(an["n"], j + 3) and m[k] == 0 and an["other"][k] == 0 and \
+                        an["rival"][k] == 0 and (k >= len(scene) or scene[k] == 0):
                     k += 1
                 if k < an["n"] and m[k] > 0:
                     m[j:k] = 1.0
@@ -1924,15 +1950,16 @@ def visibility(an):
 def crop_center(an, s, e):
     i0 = int(max(0, s) / STEP)
     i1 = max(i0 + 1, int(e / STEP))
-    mp = an.get("main_pos")
-    if mp is not None and len(mp):                    # the PERSON's face, not simply the biggest face
-        sel = mp[i0:i1]
-        sel = sel[~np.isnan(sel[:, 0])] if len(sel) else sel
-        if len(sel) >= max(1, 0.25 * (i1 - i0)):
-            return float(np.median(sel[:, 0])), float(np.median(sel[:, 1])), True
-    fs = [f for f in an["faces"][i0:i1] if f]
-    if fs and len(fs) >= 0.3 * (i1 - i0):
-        return float(np.median([f[0] for f in fs])), float(np.median([f[1] for f in fs])), True
+    if an.get("person_mode") is not False:
+        mp = an.get("main_pos")
+        if mp is not None and len(mp):                    # the PERSON's face, not simply the biggest face
+            sel = mp[i0:i1]
+            sel = sel[~np.isnan(sel[:, 0])] if len(sel) else sel
+            if len(sel) >= max(1, 0.25 * (i1 - i0)):
+                return float(np.median(sel[:, 0])), float(np.median(sel[:, 1])), True
+        fs = [f for f in an["faces"][i0:i1] if f]
+        if fs and len(fs) >= 0.3 * (i1 - i0):
+            return float(np.median([f[0] for f in fs])), float(np.median([f[1] for f in fs])), True
     mx = an["mx"][i0:i1]
     cx = float(np.median(mx)) if len(mx) else 0.5
     return 0.5 + 0.6 * (cx - 0.5), 0.5, False
@@ -2737,17 +2764,39 @@ def _search(query, n=20, site="yt", *, deadline=None):
 
 
 SONG_RE = re.compile(r"(?i)(?:song|music|sound|audio|track|🎵|🎶)\s*[:\-–]\s*([^\n#|]{3,80})")
+_JUNK_SONG_RE = re.compile(
+    r"(?i)(?:^\s*[,;]|,.*,|\b(?:review|walkaround|interior|exterior|mansory|supersuv|unboxing|"
+    r"subscribe|channel|instagram|tiktok\.com|youtube\.com|http|www\.|compilation|episode|part \d|"
+    r"audi [rsq]+\d|bmw m\d|mercedes amg|porsche \d|lamborghini|ferrari|4k|60fps|1080p|uhd)\b)"
+)
+
+
+def _is_valid_song_title(txt):
+    s = str(txt or "").strip(" .,-–—|•")
+    if not (3 <= len(s) <= 68):
+        return False
+    if sum(c.isalpha() for c in s) < 3:
+        return False
+    if _JUNK_SONG_RE.search(s):
+        return False
+    if s.count(",") >= 2 or "#" in s:
+        return False
+    return True
 
 
 def _song_of(meta):
     """The song an edit uses: TikTok/YouTube music fields, or 'song: ...' in the description/title."""
     track, artist = meta.get("track"), meta.get("artist") or meta.get("creator")
     if track and not re.search(r"(?i)original sound|son original|originalton", track):
-        return f"{artist} - {track}" if artist else track
+        cand = f"{artist} - {track}" if artist else track
+        if _is_valid_song_title(cand):
+            return cand.strip(" .-")
     for txt in (meta.get("description") or "", meta.get("title") or ""):
         m = SONG_RE.search(txt)
         if m:
-            return m.group(1).strip(" .-")
+            cand = m.group(1).strip(" .-")
+            if _is_valid_song_title(cand):
+                return cand
     return None
 
 
@@ -2960,27 +3009,55 @@ def find_inspiration(query, wd, progress, topic="", deep=8, extra_queries=None, 
                 ident=references.canonical(e)
                 if ident and 5 <= (e.get("duration") or 30) <= 90:
                     found[ident[0]]=e
+        # When direct TikTok/Instagram tag endpoints are blocked/broken upstream,
+        # pull vertical short-form edit references via YouTube Shorts (#shorts / tiktok edit)
+        # so reference research and trending song discovery never silently return 0 edits.
+        if not social_refs and not YT_BLOCK.get("bot"):
+            short_base = (topic or query or "").strip()
+            if short_base:
+                for sq in (f"{short_base} edit #shorts", f"{short_base} tiktok edit #shorts"):
+                    for e in _search(sq, 10, "yt"):
+                        ident = references.canonical(e)
+                        if ident and 5 <= (e.get("duration") or 30) <= 75:
+                            found[ident[0]] = e
+                            social_refs.append(e)
         social_status = {p: ("ok" if any((r.get("platform") or r.get("site")) == p for r in social_refs) else "empty")
                          for p in active_platforms if p in ("tiktok", "instagram")}
         index.add(found.values())
         candidates=index.retrieve(lookup,limit=24)
         details=[]
+        to_fetch=[]
+        detail_cap=max(4,min(6,deep))
+        now_t=time.time()
         for e in candidates:
             if e.get("site") not in ("yt","tiktok") or (e.get("site")=="yt" and YT_BLOCK.get("bot")):
                 continue
-            if len(details)>=max(8,min(20,deep*2)): break
-            if time.time()-float(e.get("details_checked") or 0)>3*86400:
-                e["details_checked"]=time.time()
-                try:
-                    p=sh(_ytdlp()+["-j","--skip-download","--no-playlist",e["url"]],timeout=45)
-                    m=json.loads(p.stdout.decode("utf-8","replace").strip().splitlines()[0])
-                    e.update(title=m.get("title") or e.get("title"),tags=(m.get("tags") or [])[:15],
-                             views=m.get("view_count") or e.get("views"),likes=m.get("like_count") or 0,
-                             song=_song_of(m),uploaded=m.get("upload_date"),license=m.get("license"),
-                             duration=m.get("duration") or e.get("duration"))
-                except Cancelled: raise
-                except (OSError,ValueError,TypeError,IndexError,subprocess.SubprocessError): pass
+            if len(details)>=detail_cap: break
+            if now_t-float(e.get("details_checked") or 0)>3*86400:
+                e["details_checked"]=now_t
+                to_fetch.append(e)
             details.append(e)
+        if to_fetch:
+            def _fetch_detail(item):
+                try:
+                    p=sh(_ytdlp()+["-j","--skip-download","--no-playlist",item["url"]],timeout=30)
+                    m=json.loads(p.stdout.decode("utf-8","replace").strip().splitlines()[0])
+                    return item, m
+                except Cancelled: raise
+                except (OSError,ValueError,TypeError,IndexError,subprocess.SubprocessError):
+                    return item, None
+            if len(to_fetch)>1:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=min(2,len(to_fetch))) as pool:
+                    fetched_rows=list(pool.map(_fetch_detail,to_fetch))
+            else:
+                fetched_rows=[_fetch_detail(to_fetch[0])]
+            for item, m in fetched_rows:
+                if isinstance(m,dict):
+                    item.update(title=m.get("title") or item.get("title"),tags=(m.get("tags") or [])[:15],
+                                views=m.get("view_count") or item.get("views"),likes=m.get("like_count") or 0,
+                                song=_song_of(m),uploaded=m.get("upload_date"),license=m.get("license"),
+                                duration=m.get("duration") or item.get("duration"))
         index.add(details)
         sampled=0
         # Retrieval is relevance-first, not a global average of unrelated styles.
@@ -3040,7 +3117,7 @@ def find_inspiration(query, wd, progress, topic="", deep=8, extra_queries=None, 
               scene_withheld=len(scene_advisory))
     prof["song_evidence"]=[dict(song=e["song"],url=e["url"],views=e.get("views") or 0,
                        uploaded=e.get("uploaded"),channel=e.get("channel",""),title=e.get("title",""))
-                       for e in relevant if e.get("song") and e.get("url")]
+                       for e in relevant if e.get("song") and _is_valid_song_title(e["song"]) and e.get("url")]
     songs={}
     for e in prof["song_evidence"]:
         key=e["song"].casefold()
@@ -3125,35 +3202,35 @@ EDIT_STYLES = {
 PRESETS = {
     # drill: colour with white flashes and blown highlights, big bold words, little black (dsp.ae references:
     # 7-11 % black, 22-84 white flash frames per edit)
-    "drill": {"palette": "film", "shot": 0.4, "rhythm": "bimodal", "cards": 0.03, "censor_n": 2, "drop_fx": True,
-              "glitch": 0.4, "shake": 0.55, "rgb": 0.45, "fx3d": 1.0, "repeat": 0.6, "lyrics": True,
-              "lyric_style": "big", "doodle": 0, "aura_n": 1, "eyes_n": 2, "glow": 0.32, "flash": 0.7,
-              "hit_menu": ["exposure", "strobe", "look"], "breaks": 0.9},
-    "darkrap": {"palette": "noir_green", "shot": 0.6, "rhythm": "bimodal", "cards": 0.08, "glints": 0.8,
-                "eyes_n": 3, "fx3d": 0.8, "lyrics": True, "lyric_style": "tracked", "drop_fx": True, "glow": 0.2,
-                "doodle": 1},
-    "underground": {"palette": "cold", "shot": 1.6, "intro_shot": 2.4, "rhythm": "even", "strip": 2.2, "vhs": True,
-                    "lyrics": True, "lyric_style": "tracked", "glitch": 0.15, "shake": 0.15, "hits": 0.25,
-                    "glints": 0.6, "cards": 0.06, "fx3d": 0.3, "doodle": 0, "drop_fx": "soft", "grain": 0.75},
+    "drill": {"palette": "film", "shot": 0.45, "rhythm": "bimodal", "cards": 0.0, "censor_n": 0, "drop_fx": True,
+              "glitch": 0.25, "shake": 0.5, "rgb": 0.35, "fx3d": 0.0, "repeat": 0.4, "lyrics": False,
+              "lyric_style": "big", "doodle": 0, "aura_n": 0, "eyes_n": 0, "glow": 0.24, "flash": 0.65,
+              "hit_menu": ["exposure"], "breaks": 0.0},
+    "darkrap": {"palette": "noir_green", "shot": 0.6, "rhythm": "bimodal", "cards": 0.0, "glints": 0.0,
+                "eyes_n": 0, "fx3d": 0.0, "lyrics": False, "lyric_style": "tracked", "drop_fx": True, "glow": 0.2,
+                "doodle": 0},
+    "underground": {"palette": "cold", "shot": 1.2, "intro_shot": 1.8, "rhythm": "bimodal", "strip": 0, "vhs": False,
+                    "lyrics": False, "lyric_style": "tracked", "glitch": 0.12, "shake": 0.18, "hits": 0.25,
+                    "glints": 0.0, "cards": 0.0, "fx3d": 0.0, "doodle": 0, "drop_fx": "soft", "grain": 0.25},
     # football: median shot 0.2-0.5 s, mostly black & white / desaturated (fernann, kiqoprdz, joof, motionkick)
     "velocity": {"shot": 0.5, "ramps": 0.95, "pulse_all": True, "glow": 0.2, "hits": 0.35, "glitch": 0.15,
-                 "shake": 0.35, "palette": "mono", "rhythm": "bimodal", "cards": 0.0, "doodle": 0, "echo_n": 2,
+                 "shake": 0.35, "palette": "mono", "rhythm": "bimodal", "cards": 0.0, "doodle": 0, "echo_n": 0,
                  "drop_fx": True},
-    "phonkfootball": {"palette": "mono", "shot": 0.5, "rhythm": "bimodal", "dutch_n": 2, "shake": 0.6,
-                      "glitch": 0.35, "drop_fx": True, "breaks": 1.0, "cards": 0.05, "doodle": 0, "fx3d": 0.5,
-                      "loop": True, "end_card": False, "echo_n": 1},
-    "cinematic": {"palette": "film", "shot": 1.8, "intro_shot": 2.6, "slowmo": True, "ramps": 0.8, "glow": 0.26,
-                  "glitch": 0.05, "shake": 0.1, "rgb": 0.05, "hits": 0.2, "rhythm": "even", "cards": 0.0,
-                  "strip": 2.0, "doodle": 0, "fx3d": 0.2, "drop_fx": "soft", "repeat": 0},
-    "basketball": {"palette": "faded", "shot": 0.55, "rhythm": "bimodal", "echo_n": 3, "flash": 0.55,
-                   "glitch": 0.2, "drop_fx": True, "doodle": 0, "fx3d": 0.6, "strip": 1.25, "loop": True,
+    "phonkfootball": {"palette": "mono", "shot": 0.5, "rhythm": "bimodal", "dutch_n": 0, "shake": 0.55,
+                      "glitch": 0.25, "drop_fx": True, "breaks": 1.0, "cards": 0.0, "doodle": 0, "fx3d": 0.0,
+                      "loop": True, "end_card": False, "echo_n": 0},
+    "cinematic": {"palette": "film", "shot": 1.6, "intro_shot": 2.2, "slowmo": True, "ramps": 0.8, "glow": 0.22,
+                  "glitch": 0.0, "shake": 0.08, "rgb": 0.05, "hits": 0.15, "rhythm": "bimodal", "cards": 0.0,
+                  "strip": 0, "doodle": 0, "fx3d": 0.0, "drop_fx": "soft", "repeat": 0},
+    "basketball": {"palette": "faded", "shot": 0.55, "rhythm": "bimodal", "echo_n": 0, "flash": 0.5,
+                   "glitch": 0.15, "drop_fx": True, "doodle": 0, "fx3d": 0.0, "strip": 0, "loop": True,
                    "end_card": False, "action_fast": True},
     "car": {"palette": "dark", "keephue": False, "shot": 0.60, "rhythm": "bimodal", "ramps": 0.65, "trans": 0.35,
-            "dutch_n": 1, "detail_slow": True, "emblem": True, "glints": 0.0, "glitch": 0.08, "shake": 0.25,
+            "dutch_n": 0, "detail_slow": True, "emblem": False, "glints": 0.0, "glitch": 0.05, "shake": 0.25,
             "cards": 0.0, "doodle": 0, "fx3d": 0.0, "aura_n": 0, "eyes_n": 0, "drop_fx": True},
     "gym": {"palette": "dark", "shot": 0.55, "rhythm": "bimodal", "shake": 0.6, "flash": 0.6, "glow": 0.22,
-            "cards": 0.1, "card_words": ["NO DAYS OFF", "DISCIPLINE", "EARN IT", "ONE MORE REP", "OBSESSED"],
-            "drop_fx": True, "doodle": 0, "fx3d": 0.5, "aura_n": 2},
+            "cards": 0.0, "card_words": ["NO DAYS OFF", "DISCIPLINE", "EARN IT", "ONE MORE REP", "OBSESSED"],
+            "drop_fx": True, "doodle": 0, "fx3d": 0.0, "aura_n": 0},
 }
 PRESET_ALIASES = {"ukdrill": "drill", "nydrill": "drill", "dark": "darkrap", "darkrapper": "darkrap",
                   "trap": "darkrap", "football": "velocity", "soccer": "velocity", "footballvelocity": "velocity",
@@ -3230,12 +3307,11 @@ def category_weights(cat, music, o):
     if cat == "drill":
         return {"drill": 4.0, "darkrap": 0.8, "underground": 0.4}
     if cat == "rap":
-        w = {"darkrap": 1.4, "underground": 1.0, "drill": 0.5, "lyric": 0.5, "montage": 0.5, "aura": 0.3}
+        w = {"darkrap": 1.5, "underground": 1.0, "drill": 0.6, "montage": 0.8, "aura": 0.4}
         if 136 <= bpm <= 148 or 68 <= bpm <= 74:
             w["drill"] += 1.6                       # drill tempo (half-time feel counted too)
         if mood == "calm":
             w["underground"] += 1.0
-            w["lyric"] += 0.5
         return w
     if cat == "football":
         w = {"velocity": 1.4, "phonkfootball": 1.0, "cinematic": 0.5, "montage": 0.4}
@@ -4301,7 +4377,7 @@ def ai_label_footage(srcs, infos, ans, topic, name, progress, max_frames=None, r
             return cached_n > 0
     total = sum(min(a["dur"], a.get("dead_from", a["dur"])) for a in ans)
     # Match the actual rounded rate sent to FFmpeg on long collections.
-    step = float(f"{max(1.5, total / max_frames):.3f}")
+    step = float(f"{max(1.5 if total <= 10.0 else 0.9, total / max_frames):.3f}")
     items = []
     for si, (p, inf) in enumerate(zip(srcs, infos)):
         h_ = even(320 * inf["h"] / inf["w"])
@@ -4311,6 +4387,7 @@ def ai_label_footage(srcs, infos, ans, topic, name, progress, max_frames=None, r
                 items.append((si, t, fr.copy()))
     if not items:
         return False
+    non_human = bool(ref_img is None and ans and all(a.get("person_mode") is False for a in ans))
     who = f" The edit is about {name}." if name else (f" The edit is about {topic}." if topic else "")
     n_done = 0
     for b0 in range(0, len(items), 9):
@@ -4331,7 +4408,7 @@ def ai_label_footage(srcs, infos, ans, topic, name, progress, max_frames=None, r
                        f" \"subject\" is true ONLY if the tile shows that same person: compare face, hair, skin, "
                        f"tattoos, build; if their face is covered (mask, balaclava) compare build, clothing and "
                        f"style. A different person is false even if they look similar.")
-        j = ai_json(director.tile_prompt(len(batch), who, ref_txt),
+        j = ai_json(director.tile_prompt(len(batch), who, ref_txt, non_human=non_human),
                     imgs, timeout=240, schema=director.tile_schema(len(batch)),
                     accept=lambda answer: director.complete_tiles(answer, len(batch)),
                     partial_score=lambda answer: sum(len(row)-1 for row in director.valid_tiles(answer,len(batch))))
@@ -4349,7 +4426,7 @@ def ai_label_footage(srcs, infos, ans, topic, name, progress, max_frames=None, r
                 continue
             i0,i1=bounded
             for key, dflt in (("ai_hype", np.nan), ("ai_bad", 0.0), ("ai_subject", np.nan), ("ai_face", 0.0),
-                              ("ai_size", np.nan)):
+                              ("ai_size", np.nan), ("ai_interview", 0.0)):
                 an.setdefault(key, np.full(an["n"], dflt))
             if "hype" in tl:
                 an["ai_hype"][i0:i1] = tl["hype"]
@@ -4361,7 +4438,9 @@ def ai_label_footage(srcs, infos, ans, topic, name, progress, max_frames=None, r
             if sz is not None:
                 an["ai_size"][i0:i1] = sz
             if "type" in tl:
-                an["ai_face"][i0:i1] = float(tl["type"] in ("closeup", "face", "interview"))
+                t_low = str(tl["type"]).lower()
+                an["ai_face"][i0:i1] = float(t_low in ("closeup", "face", "interview"))
+                an["ai_interview"][i0:i1] = float(t_low == "interview")
                 an.setdefault("_observed_types", []).append(tl["type"])
             n_done += 1
     for an in ans:                    # fold the AI's opinion into the numbers the planner uses
@@ -4370,7 +4449,8 @@ def ai_label_footage(srcs, infos, ans, topic, name, progress, max_frames=None, r
             z = np.where(np.isnan(hy), 0.0, (hy - 5) / 2.5)
             an["score"] = an["score"] + 0.6 * z
             an["inten"] = an["inten"] + 0.5 * z
-            an["facesize"] = np.maximum(an["facesize"], 0.2 * an["ai_face"])
+            if an.get("person_mode") is not False:
+                an["facesize"] = np.maximum(an["facesize"], 0.2 * an["ai_face"])
             an["vis"] = visibility(an)
             an["vis_ok"] = True
     if ref_img is not None and n_done:
@@ -4382,7 +4462,7 @@ def ai_label_footage(srcs, infos, ans, topic, name, progress, max_frames=None, r
         if not isinstance(cache, dict):
             cache = {}
             setattr(memo, "_ai_label_cache", cache)
-        _keep_keys = ("ai_hype", "ai_bad", "ai_subject", "ai_face", "ai_size", "_observed_types", "ai_had_ref")
+        _keep_keys = ("ai_hype", "ai_bad", "ai_subject", "ai_face", "ai_size", "ai_interview", "_observed_types", "ai_had_ref")
         cache[cache_key] = (
             n_done,
             [{k: (an[k].copy() if isinstance(an[k], np.ndarray) else (list(an[k]) if isinstance(an[k], list) else an[k]))
@@ -4848,7 +4928,9 @@ def enforce_identity(plan, ans, progress=None, allow_merge=True):
                     continue
                 i0_ = int(s0 / STEP)
                 i1_ = max(i0_ + 1, int((s0 + p["span"]) / STEP))
-                v = float(np.mean(an["score"][i0_:i1_])) + 0.5 * sh2 + (0.2 if si == p["src"] else 0.0)
+                iv_pen = 3.0 if ("ai_interview" in an and not an.get("allow_interview")
+                                 and float(np.nanmean(an["ai_interview"][i0_:i1_])) >= 0.5) else 0.0
+                v = float(np.mean(an["score"][i0_:i1_])) + 0.5 * sh2 + (0.2 if si == p["src"] else 0.0) - iv_pen
                 if v > best_v:
                     best, best_v = (si, float(s0)), v
         if best is not None:
@@ -4952,7 +5034,7 @@ def window_penalty(an, s, e, strict=True):
     if an.get("person_mode") and an.get("id_ref") and "main" in an and not an.get("own_footage"):
         seg_ = an["main"][i0:i1]
         if len(seg_) == 0 or float((seg_ > 0).mean()) < 0.6:
-            pen += 5.0                                   # the requested person is not confirmed for most of it: never
+            pen += 5.0                               # must agree with shot_is_them biometric identity check
         else:                                            # used (one confirmed frame no longer carries a whole shot)
             mp_ = an.get("main_pos")
             if mp_ is not None and len(an.get("rival", [])):
@@ -4977,6 +5059,10 @@ def window_penalty(an, s, e, strict=True):
             bad_seg = an["ai_bad"][i0:i1]
             if len(bad_seg) and float(np.nanmean(bad_seg)) >= 0.5:
                 pen += 3.0
+        if "ai_interview" in an and not an.get("allow_interview"):
+            int_seg = an["ai_interview"][i0:i1]
+            if len(int_seg) and float(np.nanmean(int_seg)) >= 0.5:
+                pen += 1.40 if strict else 0.35          # sit-down couch interviews lose to dynamic music videos/concerts, while staying usable as safe fallback
         mp_ = an.get("main_pos")
         if mp_ is not None and len(an.get("rival", [])):  # someone else's face clearly bigger than theirs
             mh = np.nan_to_num(mp_[i0:i1, 2], nan=0.0)
@@ -4989,6 +5075,33 @@ def window_penalty(an, s, e, strict=True):
         if "main" in an and an["other"][i0:i1].max(initial=0) > 0 and an["main"][i0:i1].max(initial=0) == 0:
             # face recognition: another person, not the main person (with a reference identity: certain -> never)
             pen += (3.5 if strict else 2.0) if an.get("id_ref") else 1.0
+    elif an.get("person_mode") is False and not an.get("id_ref") and not an.get("needs_id"):
+        # Non-human / automotive / object edits: reject talking hosts, dealers,
+        # reviewers, rival vehicles, empty interiors, and non-subject filler.
+        if "ai_subject" in an:
+            subj = an["ai_subject"][i0:i1]
+            valid_subj = subj[~np.isnan(subj)]
+            if len(valid_subj) and float(valid_subj.max()) == 0.0:
+                pen += 4.0
+        if "ai_bad" in an:
+            bad_seg = an["ai_bad"][i0:i1]
+            if len(bad_seg) and float(np.nanmean(bad_seg)) >= 0.5:
+                pen += 3.2
+        if "ai_face" in an and an["ai_face"][i0:i1].max(initial=0) > 0.5:
+            pen += 3.5
+        elif len(an.get("facesize", [])) and float(an["facesize"][i0:i1].max(initial=0)) >= 0.14:
+            pen += 3.5
+    if "ai_hype" in an:
+        hy_seg = an["ai_hype"][i0:i1]
+        valid_hy = hy_seg[~np.isnan(hy_seg)]
+        if len(valid_hy):
+            hm = float(np.mean(valid_hy))
+            if hm <= 3.0:
+                # Keep non-strict person_mode below enforce_identity's 1.5 hard cutoff
+                # so confirmed faces never crash when a model rates a shot low-hype.
+                pen += (2.2 if strict else 0.5) if an.get("person_mode") else 2.4
+            elif hm <= 4.5:
+                pen += (1.0 if strict else 0.25) if an.get("person_mode") else 1.0
     if "vis" in an and an.get("vis_ok") and (an.get("person_mode") or an.get("face_ratio", 0) > 0.3):
         vis = float(np.max(an["vis"][i0:i1], initial=0))
         if an.get("person_mode"):
@@ -5556,7 +5669,9 @@ def collect_cands(ans, typical, rng, strict=True):
                 face *= 1.0 if an["main"][i0:i1].max(initial=0) > 0 else 0.3
             if "vis" in an and an.get("vis_ok"):        # bigger, clearer person -> better shot
                 face = max(face, 0.1 * float(min(1.5, an["vis"][i0:i1].mean())))
-            cands.append({"v": float(sc[i]) - pen + rng.uniform(0, 0.25), "si": si, "t": t,
+            iv_bias = -1.8 if ("ai_interview" in an and not an.get("allow_interview")
+                               and float(np.nanmean(an["ai_interview"][i0:i1])) >= 0.5) else 0.0
+            cands.append({"v": float(sc[i]) - pen + iv_bias + rng.uniform(0, 0.25), "si": si, "t": t,
                           "inten": float(an["inten"][i]), "face": face})
     return cands
 
@@ -5631,11 +5746,11 @@ def moment_roles(f, world):
         breathe = 0.9 * calm * (0.3 + face) + 0.3 * det * calm
         establish = 0.9 * (1 - face) * (0.3 + 0.7 * mot) + 0.3 * max(0.0, surge) * (1 - face)   # stage, crowd
     elif world == "car":
-        payoff = 1.3 * mot + 0.5 * peak + 0.3 * max(0.0, surge)
-        build = 0.8 * mot + 0.8 * max(0.0, rise)
-        reaction = 0.5 * face + 0.3 * mot
-        breathe = 1.1 * calm * min(1.0, det) + 0.3 * calm   # details: wheel, badge, interior, engine
-        establish = 0.8 * (1 - face) * (0.5 + 0.5 * calm)
+        payoff = 1.3 * mot + 0.5 * peak + 0.3 * max(0.0, surge) - 0.9 * face
+        build = 0.8 * mot + 0.8 * max(0.0, rise) - 0.9 * face
+        reaction = 0.7 * det * (1 - face) + 0.5 * mot - 1.2 * face
+        breathe = 1.1 * calm * min(1.0, det) + 0.3 * calm - 0.9 * face   # details: wheel, badge, headlights, taillights
+        establish = 0.8 * (1 - face) * (0.5 + 0.5 * calm) - 0.6 * face
     elif world == "gym":
         payoff = 1.0 * rep * mot + 0.8 * peak * mot + 0.4 * face * mot
         build = 0.9 * rep * (1 - peak) + 0.4 * mot
@@ -6210,21 +6325,55 @@ def plan_by_roles(ans, cands, cuts, durs, music, L, world, drop_t, typical, bloc
             chosen.update((rows[i], cols[j]) for i, j in zip(ri, ci))
         return {i: pool[chosen[i]] for i in range(n)}
 
+    def _scene_key(c_):
+        an_ = ans[c_["si"]]
+        cts_ = an_.get("cut_times") or ()
+        if cts_:
+            return (c_["si"], sum(1 for ct_ in cts_ if ct_ <= c_["t"]))
+        if n >= 10 and not an_.get("broll"):
+            return (c_["si"], int(c_["t"] // 4.5))
+        return None
+
     pick = assign(cost)
-    # capacity: a source used more often than it has distinct moments costs more, solved again
-    for _ in range(2):
+    # capacity: a source clip, source video (group), or continuous source scene
+    # used more often than its fair share costs more, solved again so no single
+    # video or single static pan hijacks the edit.
+    pool_groups = {ans[c["si"]].get("group", c["si"]) for c in pool}
+    pool_scenes = {sk for c in pool for sk in (_scene_key(c),) if sk is not None}
+    group_cap = max(3, int(math.ceil(n * 0.35))) if len(pool_groups) >= 3 else n
+    scene_cap = 1 if len(pool_scenes) >= n else (max(1, int(math.ceil(n / max(1, len(pool_scenes))))) if pool_scenes else n)
+    cost_eff = cost.copy()
+    for _ in range(4):
         uses = {}
+        g_uses = {}
+        s_uses = {}
         for i in range(n):
-            uses[pick[i]["si"]] = uses.get(pick[i]["si"], 0) + 1
+            si_ = pick[i]["si"]
+            g_ = ans[si_].get("group", si_)
+            sk_ = _scene_key(pick[i])
+            uses[si_] = uses.get(si_, 0) + 1
+            g_uses[g_] = g_uses.get(g_, 0) + 1
+            if sk_ is not None:
+                s_uses[sk_] = s_uses.get(sk_, 0) + 1
         over = {si: u - caps[si] for si, u in uses.items() if u > caps[si]}
-        if not over:
+        g_over = {g: u - group_cap for g, u in g_uses.items() if u > group_cap}
+        s_over = {sk: u - scene_cap for sk, u in s_uses.items() if u > scene_cap}
+        if not over and not g_over and not s_over:
             break
-        cost2 = cost.copy()
+        cost2 = cost_eff.copy()
         for j, c in enumerate(pool):
             u = uses.get(c["si"], 0)
             if u > caps[c["si"]]:
                 cost2[:, j] += 0.6 * (u - caps[c["si"]])
-        pick = assign(cost2)
+            gu = g_uses.get(ans[c["si"]].get("group", c["si"]), 0)
+            if gu > group_cap:
+                cost2[:, j] += 2.5 * (gu - group_cap)
+            sk_c = _scene_key(c)
+            su = s_uses.get(sk_c, 0) if sk_c is not None else 0
+            if su > scene_cap:
+                cost2[:, j] += 3.2 * (su - scene_cap)
+        cost_eff = cost2
+        pick = assign(cost_eff)
     if vis_emb:
         chosen_j = {i: next((j for j, c in enumerate(pool) if c is pick[i]), None) for i in range(n)}
         dup_pen = np.zeros(len(pool))
@@ -6232,12 +6381,12 @@ def plan_by_roles(ans, cands, cuts, durs, music, L, world, drop_t, typical, bloc
         n_dup = 0
         for j, e_ in vis_emb.items():
             sims_ = [float(e_ @ u_) for u_ in used_e]
-            close = sum(1 for x_ in sims_ if x_ >= 0.92)
+            close = sum(1 for x_ in sims_ if x_ >= 0.88)
             if close >= 2 or (close == 1 and j not in chosen_j.values()):
-                dup_pen[j] = 1.2
+                dup_pen[j] = 2.4
                 n_dup += 1
         if n_dup:
-            pick = assign(cost + dup_pen[None, :])
+            pick = assign(cost_eff + dup_pen[None, :])
             log(f"vision: {n_dup} near-duplicate moment(s) pushed back")
     # run-ups: the build shot right before a payoff = the seconds before the payoff in the same clip
     runup = 0
@@ -6575,11 +6724,43 @@ def plan_montage(ans, st, L, music, rng, dialogue=None):
     if isinstance(bp, dict) and not tmpl:
         if music is not None and not music.get("_unmetered_excerpt") and not dialogue and not st.get("flicker"):
             try:
+                per_bp = float(music.get("period") or 0.5)
+                # Ensure a genuine build-up -> drop contrast even when the song excerpt
+                # opens hot (drop_t == 0): anchor drop_t to the strongest phrase/beat in [22%, 40%]
+                # and breathe through weak off-beat chops before drop_t so intro shots hold 0.9-1.5s
+                # before slamming into tight drop/cascade cuts.
+                if (not drop_t or drop_t <= 0.15) and L >= 10.0 and len(cuts) >= 8:
+                    lo_d, hi_d = 0.22 * L, 0.40 * L
+                    phr_d = [float(x) for x in (music.get("phrases") if music.get("phrases") is not None else [])
+                             if lo_d <= float(x) <= hi_d]
+                    cand_i = [i for i in range(2, len(cuts) - 3) if lo_d <= cuts[i] <= hi_d]
+                    if cand_i:
+                        best_di = max(cand_i, key=lambda i: (
+                            (0.45 if any(abs(cuts[i] - ph) <= 0.15 for ph in phr_d) else 0.0)
+                            + float(strengths[i] if i < len(strengths) else 0.5)
+                            - 0.25 * abs(cuts[i] - 0.30 * L) / max(1.0, L)
+                        ))
+                        drop_t = float(cuts[best_di])
+                        slow_until = max(slow_until, drop_t)
+                if drop_t and drop_t >= 2.2 and len(cuts) >= 7:
+                    # Merge overly choppy sub-0.75s intro cuts before drop_t into deliberate 0.9-1.6s holds
+                    pre_c, pre_s = [cuts[0]], [strengths[0]]
+                    idx_d = next((i for i in range(1, len(cuts) - 1) if cuts[i] >= drop_t - 0.04), len(cuts) - 1)
+                    for ci in range(1, idx_d):
+                        gap_prev = cuts[ci] - pre_c[-1]
+                        gap_to_drop = cuts[idx_d] - pre_c[-1]
+                        # Keep a crisp riser cut right before drop_t (0.45-0.95s), otherwise let intro breathe
+                        if gap_prev < 0.78 and gap_to_drop > 0.95 and (cuts[min(idx_d, ci + 1)] - pre_c[-1]) <= 1.65:
+                            continue
+                        pre_c.append(cuts[ci])
+                        pre_s.append(strengths[ci])
+                    cuts = pre_c + cuts[idx_d:]
+                    strengths = pre_s + strengths[idx_d:]
                 if drop_t:
                     cuts, strengths = momentum.build_drop_cascade(
-                        cuts, strengths, drop_t, music["period"], blueprint=bp, duration=L, fps=FPS, events=events)
+                        cuts, strengths, drop_t, per_bp, blueprint=bp, duration=L, fps=FPS, events=events)
                 cuts, strengths, contrast_audit = momentum.apply_contrast_holds(
-                    cuts, strengths, music["period"], drop_t=drop_t or None, blueprint=bp,
+                    cuts, strengths, per_bp, drop_t=drop_t or None, blueprint=bp,
                     sections=(list(music["sections"]) if music.get("sections") is not None else ()),
                     phrases=(list(music["phrases"]) if music.get("phrases") is not None else ()),
                     protected=slow_until, fps=FPS)
@@ -6624,10 +6805,18 @@ def plan_montage(ans, st, L, music, rng, dialogue=None):
     sep = max(need_max, min(4.0, total_src / max(1, n) * 0.6))
     groups = [an.get("group", si) for si, an in enumerate(ans)]
     n_groups = len(set(groups))
-    chosen, used = [], {}
+    cand_groups = {groups[c["si"]] for c in cands if not ans[c["si"]].get("broll")}
+    def _cand_scene(c_):
+        an_ = ans[c_["si"]]
+        cts_ = an_.get("cut_times") or ()
+        return (c_["si"], sum(1 for ct_ in cts_ if ct_ <= c_["t"]) if cts_ else int(c_["t"] // 4.5))
+    cand_scenes = {_cand_scene(c) for c in cands if not ans[c["si"]].get("broll")}
+    group_cap = max(3, int(math.ceil(n * 0.35))) if len(cand_groups) >= 3 else n
+    chosen, used, used_scenes = [], {}, {}
     bcap = int(round(n * st.get("broll", 0.1))) if any(a.get("broll") for a in ans) else 0
     cands = cands[:4000]
-    for _ in range(6):
+    for pass_idx in range(6):
+        enforce_gcap = (len(cand_groups) >= 3 and pass_idx < 4)
         while len(chosen) < n:
             best, best_v = None, -1e9
             for c in cands:
@@ -6636,7 +6825,11 @@ def plan_montage(ans, st, L, music, rng, dialogue=None):
                 g = groups[c["si"]]
                 if ans[c["si"]].get("broll") and sum(1 for o_ in chosen if ans[o_["si"]].get("broll")) >= bcap:
                     continue                           # symbolic inserts: only a few
-                v = c["v"] - (0.7 * used.get(g, 0) if n_groups > 1 else 0.0)   # spread over many videos
+                if enforce_gcap and used.get(g, 0) >= group_cap:
+                    continue                           # per-video diversity cap when >= 3 videos exist
+                sk = _cand_scene(c)
+                sc_pen = 2.8 * used_scenes.get(sk, 0) if len(cand_scenes) >= max(4, n // 2) else 0.0
+                v = c["v"] - (0.85 * used.get(g, 0) if n_groups > 1 else 0.0) - sc_pen   # spread over many videos & distinct scenes
                 if v > best_v and all(not (o["si"] == c["si"] and abs(o["t"] - c["t"]) < sep) for o in chosen) \
                         and all(not (b[0] == c["si"] and abs(b[1] - c["t"]) < sep) for b in blocked):
                     best, best_v = c, v
@@ -6644,6 +6837,8 @@ def plan_montage(ans, st, L, music, rng, dialogue=None):
                 break
             chosen.append(best)
             used[groups[best["si"]]] = used.get(groups[best["si"]], 0) + 1
+            bsk = _cand_scene(best)
+            used_scenes[bsk] = used_scenes.get(bsk, 0) + 1
         if len(chosen) >= n:
             break
         sep *= 0.5
@@ -6735,6 +6930,36 @@ def plan_montage(ans, st, L, music, rng, dialogue=None):
         except Exception as e_:
             st["_story"] = {"status": "fallback: role planning failed"}
             log("role planning failed, using the energy plan:", e_)
+    # Non-human hook purity guard: ensure opening shot (plan[0]) never uses an
+    # off-subject, blurry/bad, or talking-head face window when a clean shot exists.
+    if order and not tmpl and ans and all(a.get("person_mode") is False and not a.get("id_ref") and not a.get("needs_id") for a in ans):
+        def _nonhuman_hook_clean(si_, t_, dur_):
+            an_ = ans[si_]
+            if an_.get("broll"):
+                return False
+            i0_ = max(0, int((t_ - dur_ / 2) / STEP))
+            i1_ = max(i0_ + 1, int(math.ceil((t_ + dur_ / 2) / STEP)))
+            if "ai_subject" in an_:
+                sv_ = an_["ai_subject"][i0_:i1_]
+                vv_ = sv_[~np.isnan(sv_)]
+                if len(vv_) and float(vv_.max()) == 0.0:
+                    return False
+            if "ai_bad" in an_ and float(np.nanmean(an_["ai_bad"][i0_:i1_])) >= 0.5:
+                return False
+            if "ai_face" in an_ and float(an_["ai_face"][i0_:i1_].max(initial=0)) > 0.5:
+                return False
+            if len(an_.get("facesize", [])) and float(an_["facesize"][i0_:i1_].max(initial=0)) >= 0.14:
+                return False
+            return True
+        d0_ = durs[0] if durs else typical
+        if not _nonhuman_hook_clean(order[0][1], order[0][2], d0_):
+            clean_alt = next(
+                ((c_["v"], c_["si"], c_["t"]) for c_ in cands if _nonhuman_hook_clean(c_["si"], c_["t"], d0_)),
+                None,
+            )
+            if clean_alt is not None:
+                order[0] = clean_alt
+                log("non-human hook guard: replaced impure opening shot with clean subject window")
     used_win = []
     narrative = st.get("_story") or {}
     reserved = {}
@@ -7272,13 +7497,23 @@ def plan_montage(ans, st, L, music, rng, dialogue=None):
                     snares=[b for b,_ in sorted(((b,g) for b,g in zip(snares,interior) if g>=.55),
                             key=lambda pair:(-pair[1],pair[0]))]
                     n_h=min(n_h,len(snares))
-            menu = st.get("hit_menu") or HIT_BY_WORLD.get(world, HIT_BY_WORLD["hype"])
+            menu = list(st.get("hit_menu") or HIT_BY_WORLD.get(world, HIT_BY_WORLD["hype"]))
+            _modern_grade = bool(
+                not tmpl and not st.get("flicker") and st.get("looks", True)
+                and (st.get("color_params") or st.get("grade_look"))
+            )
+            if _modern_grade:
+                # Modern CUDA cinema edits use crisp exposure punches instead of dated
+                # 3-frame B&W/sepia LUT flashes, epilepsy black/white strobes, or black dropouts.
+                menu = [m_ for m_ in menu if m_ not in ("strobe", "black", "look")] or ["exposure"]
             if content == "closeup":
-                menu = ["look"] + [m_ for m_ in menu if m_ not in ("look", "stutter")]   # faces: no stutter
+                menu = ([m_ for m_ in menu if m_ != "stutter"] or ["exposure"]) if _modern_grade else (
+                    ["look"] + [m_ for m_ in menu if m_ not in ("look", "stutter")]   # faces: no stutter
+                )
             for q, b in enumerate(snares[:n_h]):
-                k = menu[q % len(menu)] if strong_b else "look"
+                k = menu[q % len(menu)] if strong_b else ("exposure" if _modern_grade else "look")
                 if budget.get(k, 1) <= 0:
-                    k = "look"
+                    k = "exposure" if _modern_grade else "look"
                 elif k in budget:
                     budget[k] -= 1
                 hits.append((b, k, HIT_LEN[k], alt_look))
@@ -7478,9 +7713,10 @@ def plan_montage(ans, st, L, music, rng, dialogue=None):
                     key=lambda p: -p.get("energy", 0))[:(min(2, st.get("aura_n", 2)) if st.get("aura_on") else 0)]:
         if p.get("energy", 0) > 0.5:                     # the strongest hero moments only, never a wash over the edit
             p["aura"] = True
-    calm_ = sorted([p for p in faces if not p.get("aura") and not p.get("eyes")], key=lambda p: p.get("energy", 0))
-    for p in calm_[:2]:
-        p["pop"] = True
+    if st.get("pop_on"):
+        calm_ = sorted([p for p in faces if not p.get("aura") and not p.get("eyes")], key=lambda p: p.get("energy", 0))
+        for p in calm_[:2]:
+            p["pop"] = True
     # music breaks: the music cuts out for a moment right before the drop, and once more later
     breaks = []
     # music breaks (the song muted + the picture black for a beat): only when the user asks for them ("breaks").
@@ -9167,8 +9403,10 @@ def _gpu_flow_warp_blend(a, b, flow_a, flow_b, alpha, v0=None, v1=None, sign_a=-
         h, w = a.shape[:2]
         gx, gy, sx, sy = _gpu_base_grid(w, h, dev)
         with torch.no_grad():
-            ta = torch.from_numpy(a).to(dev).float().permute(2, 0, 1).unsqueeze(0)
-            tb = torch.from_numpy(b).to(dev).float().permute(2, 0, 1).unsqueeze(0)
+            a_w = a if a.flags.writeable else np.array(a, copy=True)
+            b_w = b if b.flags.writeable else np.array(b, copy=True)
+            ta = torch.from_numpy(a_w).to(dev).float().permute(2, 0, 1).unsqueeze(0)
+            tb = torch.from_numpy(b_w).to(dev).float().permute(2, 0, 1).unsqueeze(0)
             fa = torch.from_numpy(flow_a).to(dev)
             fb = torch.from_numpy(flow_b).to(dev)
             ga = torch.stack([(gx + sign_a * fa[..., 0]) * sx - 1.0, (gy + sign_a * fa[..., 1]) * sy - 1.0], dim=-1)
@@ -10259,10 +10497,13 @@ def shot_color_luts(plan, srcs, infos=None):
         f = f[keep] if keep.sum() > 50 else f
         stats.append((f.mean(0), float(f.mean(1).std())))
     ok = [x for x in stats if x is not None]
-    if len(ok) < 3:
+    if len(ok) < 2:
         return [None] * len(plan)
     tgt_m = np.median(np.stack([m for m, _ in ok]), 0)
-    tgt_s = float(np.median([s_ for _, s_ in ok]))
+    # Harmonize extreme colour casts gently toward neutral while preserving intended brightness
+    tgt_lum = float(clamp(tgt_m.mean(), 72.0, 140.0))
+    tgt_m = 0.65 * tgt_m + 0.35 * np.full(3, tgt_lum, np.float32)
+    tgt_s = float(clamp(np.median([s_ for _, s_ in ok]), 32.0, 68.0))
     x = np.arange(256, dtype=np.float32)
     luts = []
     for st_ in stats:
@@ -10270,11 +10511,11 @@ def shot_color_luts(plan, srcs, infos=None):
             luts.append(None)
             continue
         m, sd = st_
-        g = clamp((tgt_s / max(sd, 4.0)) ** 0.5, 0.85, 1.2)
+        g = clamp((tgt_s / max(sd, 4.0)) ** 0.5, 0.82, 1.24)
         lum_m = float(m.mean())
         lut = np.zeros((1, 256, 3), np.uint8)
         for c in range(3):
-            tc = m[c] + 0.75 * (tgt_m[c] - m[c])          # 75 % of the way to the common colour balance
+            tc = m[c] + 0.82 * (tgt_m[c] - m[c])          # 82 % of the way to the harmonized cinema balance
             lut[0, :, c] = np.clip((x - lum_m) * g + lum_m + (tc - m[c]), 0, 255).astype(np.uint8)
         luts.append(lut)
     return luts
@@ -11585,20 +11826,13 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
     counts = timing.frame_counts([p["dur"] for p in plan], FPS)
     enc = pick_encoder()
     if style.get("looks", True) and style.get("grade", True) and (style.get("color_params") or style.get("grade_look")):
-        # CUDA fx_engine already performs float32 filmic contrast/color grading:
-        # avoid double-applying harsh CPU contrast, over-sharpening, or heavy
-        # grain that causes white speckled artifacts on dark paint and shadows.
+        # CUDA fx_engine already performs float32 filmic contrast, clean subtle
+        # vignette, and fine 4K digital texture: avoid double-vignetting, old-film
+        # noise speckles, or harsh CPU sharpening.
         vf = []
-        _sh = min(0.20, float(style.get("sharpen", 0.20)))
+        _sh = min(0.18, float(style.get("sharpen", 0.18)))
         if _sh > 0.02:
             vf.append(f"unsharp=5:5:{_sh:.2f}:5:5:0.0")
-        if style.get("vignette", True):
-            vf.append("vignette=angle=PI/5.8")
-        if style.get("noise_s") is not None:
-            if style["noise_s"] >= 1:
-                vf.append(f"noise=c0s={min(2, int(style['noise_s']))}:c0f=t")
-        elif style.get("grain", 0.5) > 0.35:
-            vf.append("noise=c0s=1:c0f=t")
     else:
         vf = [f"eq=contrast={style['contrast']:.3f}:saturation={1.0 if style.get('looks', True) else style['sat']:.3f}"]
         if style.get("grade", True) and not style.get("looks", True):   # teal/orange split-tone when looks are off
@@ -11634,7 +11868,7 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
     acol = AURA_COLORS.get(style.get("palette"), (255, 255, 255))
     ecol = tuple(style["eye_color"]) if style.get("eye_color") else \
         (AURA_COLORS["red"] if style.get("mood") == "aggressive" else acol)
-    dust = style.get("palette") in ("gold", "film", "mono")
+    dust = bool(style.get("vhs") or style.get("vintage_film"))
     total = sum(p["dur"] for p in plan)
     fade_in = 0.0 if style.get("loop") else style.get("fade_in", 0.35)
     qc_log = []
@@ -11936,11 +12170,19 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                 # Planned shot starts can lie between the rounded frame boundaries.
                 gt = done / FPS
                 look = p.get("look")
+                hit_look = False
                 active = [h for h in p.get("hits", ()) if h[0] <= t < h[0] + h[2] / FPS]
                 for h in active:
                     if h[1] == "look":
                         look = h[3]
-                if look:
+                        hit_look = True
+                # Avoid double-grading (and accidental legacy B&W intro washout) when
+                # the calibrated CUDA fx_engine cinema grade is active for this shot.
+                _cuda_grade_on = (
+                    not p.get("tmpl") and style.get("looks", True) and style.get("grade", True)
+                    and (bool(style.get("color_params")) or (style.get("grade_look") not in (None, "", "neutral")))
+                )
+                if look and (not _cuda_grade_on or hit_look):
                     out = apply_look(out, look)
                 if style.get("pre_vignette"):
                     # template: the vignette goes in BEFORE the grade, so the grade (which matches the reference's
@@ -12105,7 +12347,8 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                     impact_s = float(p.get("impact_strength") or 0.0)
                     zmove = p.get("zoom_move") or ""
                     cam_kw = None
-                    if impact_s > 0.05 or fx_tags or zmove in ("punch_in", "punch_out", "slam_zoom"):
+                    cur_vel = float(vel[i])
+                    if impact_s > 0.05 or fx_tags or zmove in ("punch_in", "punch_out", "slam_zoom") or cur_vel > 1.32:
                         punch_dir = ("in" if zmove in ("punch_in", "slam_zoom")
                                      else ("out" if zmove == "punch_out" else None))
                         punch_amp = (0.20 if zmove == "slam_zoom" else 0.14) if punch_dir else 0.0
@@ -12113,12 +12356,12 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                                    else (0.22 * impact_s if impact_s >= 0.7 else 0.0))
                         radial_s = (0.35 * impact_s if ("radial_blur" in fx_tags or zmove == "slam_zoom") and t < 0.22 else 0.0)
                         chroma_s = (0.45 * impact_s if ({"chromatic_split", "chroma_split", "chromatic"} & fx_tags) and t < 0.22 else 0.0)
-                        if punch_dir or shake_s > 0 or radial_s > 0 or chroma_s > 0:
+                        if punch_dir or shake_s > 0 or radial_s > 0 or chroma_s > 0 or cur_vel > 1.32:
                             cam_kw = dict(
                                 punch=punch_dir, punch_strength=punch_amp,
                                 beats=p.get("beats", ()), shake_strength=shake_s,
                                 radial_blur=radial_s, chroma_strength=chroma_s,
-                                impact_strength=impact_s, velocity=float(vel[i]),
+                                impact_strength=impact_s, velocity=cur_vel,
                             )
                     c_params = style.get("color_params") if (style.get("grade", True) and not p.get("grade_look")) else None
                     grade_look = (p.get("grade_look") or style.get("grade_look")) if style.get("grade", True) else None
@@ -12129,7 +12372,7 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                     )
                     tr_prog = 0.0
                     if tr_active:
-                        tr_dur = min(float(p.get("transition_dur") or 0.20), max(0.06, T * 0.35))
+                        tr_dur = min(float(p.get("transition_dur") or 0.24), max(0.08, T * 0.42))
                         if t < tr_dur:
                             tr_prog = clamp(t / max(1e-3, tr_dur), 0.0, 1.0)
                         else:
@@ -12733,17 +12976,19 @@ def review_edit(plan, ans, srcs, music, progress=None, attacks=()):
     for a_pos, a in enumerate(idx):
         for b in idx[a_pos + 1:]:
             ta, tb = th.get(a), th.get(b)
-            same_src = plan[a]["src"] == plan[b]["src"] and abs(plan[a]["s"] - plan[b]["s"]) < 0.5 * (plan[a]["span"] + plan[b]["span"])
+            same_clip = plan[a]["src"] == plan[b]["src"]
+            same_src = same_clip and abs(plan[a]["s"] - plan[b]["s"]) < 0.5 * (plan[a]["span"] + plan[b]["span"])
             sim = float(ta @ tb) if ta is not None and tb is not None else 0.0
             adjacent = b == idx[a_pos + 1] if a_pos + 1 < len(idx) else False
-            if same_src or sim > 0.93 or (adjacent and sim > 0.85):
+            dup_sim = (sim > 0.93) if same_clip else (sim > 0.985)
+            if same_src or dup_sim or (adjacent and sim > 0.90):
                 target = b
                 if anchor_retained(plan[b]):
                     if not anchor_retained(plan[a]):
                         target = a
                     elif not same_src:
                         continue  # visual similarity is not proof of duplicate action
-                if replace_moment(plan[target], ans, plan):
+                if replace_moment(plan[target], ans, plan, force_replace=same_src):
                     plan[target]["span"] = plan[target]["dur"] * plan[target].get("speed", 1.0)
                     th[target] = thumb(plan[target])
                     q[target] = shot_quality(ans[plan[target]["src"]], plan[target])
@@ -13127,10 +13372,15 @@ def propose_fit_motion_repair(plan, k, qc, ans, infos):
     return revised,audit
 
 
-def replace_moment(p, ans, plan, avoid_extra=(), avoid_src=(), prefer_motion=False, avoid_starts=()):
+def replace_moment(p, ans, plan, avoid_extra=(), avoid_src=(), prefer_motion=False, avoid_starts=(), force_replace=False):
     """Choose a clean unused window. Preserve a retained story anchor and impulse."""
     need = p["span"]
     best = None
+    if prefer_motion or force_replace or not (0 <= p["src"] < len(ans)) or "scene" not in ans[p["src"]]:
+        max_pen = 9.0 if (prefer_motion or force_replace) else 2.4
+    else:
+        cur_pen = window_penalty(ans[p["src"]], p["s"], p["s"] + need, False)
+        max_pen = min(2.4, cur_pen + 0.5)
     used = [(q["src"], q["s"]) for q in plan if q is not p] + list(avoid_extra)
     anchors=director.retained_story_points(p)
     for si, an in enumerate(ans):
@@ -13161,6 +13411,8 @@ def replace_moment(p, ans, plan, avoid_extra=(), avoid_src=(), prefer_motion=Fal
             if not shot_is_them(an, t, t + need)[0] or not shot_is_clean(an, t, t + need):
                 continue
             pen = window_penalty(an, t, t + need, False)
+            if pen >= max_pen:
+                continue
             seg=an["motion"][int(t / STEP):int((t+need) / STEP)+1]
             mot=float(seg.mean()) if len(seg) else 0.
             scq = float(np.mean(an["score"][int(t / STEP):int((t + need) / STEP) + 1])) \
@@ -15942,8 +16194,15 @@ def track_fit(mus, L, footage_energy=0.5, style=None):
     # Audition excerpts in the context of the desired emotional arc rather
     # than selecting the loudest section regardless of the brief.
     acc=mus.get("acc")
+    drop_abs = mus.get("drop_abs")
     def section_fit(section):
         value=float(section["score"])
+        if drop_abs is not None and section["start"] <= drop_abs <= section["start"] + L:
+            pos = (drop_abs - section["start"]) / max(1e-6, L)
+            if 0.15 <= pos <= 0.45:
+                value += 0.35
+            elif pos < 0.08:
+                value -= 0.35
         if acc is not None:
             start=int(section["start"]*AM_HZ)
             arr=acc["energy"][start:start+max(1,int(L*AM_HZ))]
@@ -16179,6 +16438,7 @@ def research_tracks(subject, category, wd, avoid=(), insp=None, research=True, n
         q = f"{category} edit"
         last = db["research"].get(q, 0)
         if now - last > TREND_FRESH_DAYS * 86400:
+            db["research"][q] = now
             try:
                 ci = find_inspiration(q, wd, None, topic=category, deep=0)
             except Exception as e:
@@ -17087,12 +17347,41 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                 _cg = bp.get("color_grade") or {}
                 if not o.get("dark_grade") and not o.get("cinematic"):
                     _gl_pal = {
-                        "dark_aura": "dark", "opium_noir": "dark", "phonk_crush": "dark",
-                        "teal_orange": "cold", "automotive_chrome": "cold",
-                        "film_warm": "film", "clean_vivid": "film", "editorial_bw": "mono",
+                        "dark_aura": "dark", "crimson_noir": "dark", "opium_noir": "dark", "phonk_crush": "dark",
+                        "dark_teal_orange": "cold", "cold_steel": "cold", "teal_orange": "cold", "automotive_chrome": "cold",
+                        "film_warm": "film", "clean_vivid": "film", "high_contrast_bw": "mono", "editorial_bw": "mono",
                     }.get(_cg.get("look"))
                     if _gl_pal:
                         style["palette"] = _gl_pal
+            # Prevent a coarse legacy `lyric` / `esdee` roll from forcing ugly
+            # blurred-bar horizontal strip (`layout="fit"`) or random Whisper
+            # lyrics when AI Director synthesized a non-lyric blueprint and the
+            # user did NOT explicitly ask for lyric/strip/fit/esdee/underground.
+            _brief_l = str(o.get("_music_brief") or "").lower()
+            _user_wants_strip = bool(
+                (explicit_style and o.get("preset") in ("lyric", "esdee", "underground"))
+                or (opts or {}).get("layout") == "fit"
+                or re.search(r"\b(?:lyric(?:video|edit)?|strip|esdee|underground)\b", _brief_l)
+            )
+            if not _user_wants_strip and not o.get("template"):
+                style["strip"] = 0
+                if o.get("lyrics") not in (True, "full"):
+                    style["lyrics"] = False
+                if not re.search(r"\b(?:vhs|vintage|retro|old film)\b", _brief_l):
+                    style["vhs"] = False
+                style["glints"] = 0.0
+                style["doodle"] = 0
+                style["dutch_n"] = 0
+                style["echo_n"] = 0
+                style["censor_n"] = 0
+                style["pop_on"] = False
+                if style_name != "facts" and not o.get("quotes"):
+                    style["cards"] = 0.0
+                if not (o.get("watermark") or WATERMARK) and not (explicit_style and o.get("preset") == "esdee"):
+                    style["end_card"] = False
+                if style_name == "lyric":
+                    style["rhythm"] = "bimodal"
+                    style["intro_shot"] = 1.6
             if style.get("grade", True):
                 if o.get("dark_grade"):
                     style["grade_look"] = "dark_aura"
@@ -17192,6 +17481,8 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                        if isinstance((insp or {}).get(k), (str, int, float))},
             reference_profiles=references.prompt_profiles(insp))
         style["anticipate"] = bool(o.get("_anticipate") and not dialogue and not style.get("_tmpl"))
+        for an_ in ans:
+            an_["allow_interview"] = bool(o.get("quotes") or mode == "talk")
         plan, breaks = plan_montage(ans, style, L, music, rng, dialogue)
         enforce_identity(plan, ans, progress, allow_merge=not o.get("template"))       # every shot: the right person and no source cut inside
         if ai_director is not None and master_plan is not None and style.get("_choreography") and not o.get("template") and style.get("looks", True):
@@ -17209,17 +17500,33 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                         p_["tin"] = None
                         if idx_ > 0:
                             plan[idx_ - 1]["tout"] = None
-                    elif tr_in_ in ("zoom_in", "zoom_out", "zoom", "slam_zoom"):
+                    elif tr_in_ in fx_engine.TRANSITION_KINDS and tr_in_ not in ("cut", "hard_cut"):
+                        # Let CUDA fx_engine.blend_transition own the seamless A->B
+                        # incoming transition (avoid double-warping with legacy CPU tin),
+                        # and add a subtle 5-frame matching lead-out on the previous shot
+                        # so motion carries continuously across the cut.
+                        p_["tin"] = None
+                        if idx_ > 0:
+                            prev_p = plan[idx_ - 1]
+                            if not prev_p.get("card") and not prev_p.get("dialogue"):
+                                if tr_in_.startswith("zoom"):
+                                    prev_p["tout"] = "zoom"
+                                    prev_p["tr_out"] = min(0.09, prev_p["dur"] * 0.25)
+                                    prev_p["tz_out"] = 0.38
+                                elif tr_in_.startswith("whip"):
+                                    prev_p["tout"] = "whip"
+                                    prev_p["tr_out"] = min(0.09, prev_p["dur"] * 0.25)
+                                    prev_p["tz_out"] = 0.38
+                                else:
+                                    prev_p["tout"] = None
+                        if tr_in_ == "flash" and not o.get("no_flash"):
+                            p_["flash"] = True
+                    elif tr_in_ in ("zoom", "slam_zoom"):
                         p_["tin"] = "zoom"
-                        if idx_ > 0 and p_.get("phase") in ("drop", "climax"):
+                        if idx_ > 0 and p_.get("arc_phase") in ("drop", "climax"):
                             plan[idx_ - 1]["tout"] = "zoom"
-                    elif tr_in_.startswith("whip") or tr_in_ == "slide":
+                    elif tr_in_ in ("whip", "slide"):
                         p_["tin"] = "whip"
-                        if idx_ > 0 and p_.get("phase") in ("drop", "climax", "cascade"):
-                            plan[idx_ - 1]["tout"] = "whip"
-                    elif tr_in_ == "flash" and not o.get("no_flash"):
-                        p_["tin"] = "flash"
-                        p_["flash"] = True
                     elif tr_in_ in ("blur", "dip", "spin"):
                         p_["tin"] = tr_in_
                     if ({"drop_flash", "flash"} & tags_) and not o.get("no_flash"):
@@ -17230,19 +17537,37 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                         p_["rgb"] = True
                     else:
                         p_["rgb"] = False
-                    if {"impact_shake", "shake"} & tags_:
+                    _max_shakes_rb = int((master_plan.get("restraint_budget") or {}).get("max_shakes", 2))
+                    if ({"impact_shake", "shake"} & tags_) and _max_shakes_rb > 0:
                         p_["impact_strength"] = max(float(p_.get("impact_strength") or 0.0), 0.72)
                         if p_.get("zoom") in (None, "push", "pull", "static"):
                             p_["zoom"] = "shake"
                     else:
                         if p_.get("zoom") == "shake":
                             p_["zoom"] = "push"
-                        if not p_.get("is_drop"):
+                        if _max_shakes_rb <= 0 or not p_.get("is_drop"):
                             p_["impact"] = False
+                            p_["impact_strength"] = 0.0
+                    _phase_i = p_.get("arc_phase") or ""
+                    _curve_i = str(p_.get("speed_curve") or "")
                     if ({"velocity_ramp", "speed_ramp", "twixtor_slowmo", "velocity_snap"} & tags_
-                            or (p_.get("phase") in ("drop", "climax") and style.get("ramps", 0) >= 0.35)):
+                            or (_phase_i in ("drop", "climax", "cascade") and style.get("ramps", 0) >= 0.35)):
                         if not p_.get("dialogue") and not p_.get("card") and float(p_.get("dur") or 0) >= 0.35:
                             p_["ramp"] = True
+                            if _curve_i in ("velocity_snap", "impact_ramp", "slow_to_burst", "freeze_pop"):
+                                p_["curve_intensity"] = 0.85
+                                # Give dynamic velocity ramps enough source span so the fast
+                                # entry/exit burst actually accelerates instead of stretching slow-mo.
+                                _si_r = p_.get("src")
+                                if isinstance(_si_r, int) and 0 <= _si_r < len(ans):
+                                    _an_r = ans[_si_r]
+                                    _u_r = min(_an_r["dur"], _an_r.get("dead_from", _an_r["dur"]))
+                                    _want_span = float(p_.get("dur") or 0.5) * 1.12
+                                    if float(p_.get("span") or 0.0) < _want_span and p_["s"] + _want_span < _u_r - 0.08:
+                                        if shot_is_clean(_an_r, p_["s"], p_["s"] + _want_span):
+                                            p_["span"] = _want_span
+                    elif _curve_i == "smooth_float":
+                        p_["curve_intensity"] = 0.65
                     if not ({"aura_glow", "halation", "glow", "aura"} & tags_):
                         p_["aura"] = False
                     if not tags_ and not p_.get("is_drop"):
@@ -17292,7 +17617,7 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                     return False
                 i0_ = max(0, int(p_["s"] / STEP))
                 i1_ = max(i0_ + 1, min(an_["n"], int(math.ceil((p_["s"] + p_["span"]) / STEP))))
-                seg_ = an_["ai_subject"][i0_:i1]
+                seg_ = an_["ai_subject"][i0_:i1_]
                 v_ = seg_[~np.isnan(seg_)]
                 return bool(len(v_) and float(v_.max()) == 0.0)
             if _shot_lum(plan[0]) < 52.0 or _shot_non_subj(plan[0]):
@@ -17354,6 +17679,23 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                     la["dur"] += take
                 la.update(card=True, emblem=em, hits=[])
                 style["end_card"] = False
+        # When the user explicitly supplies hook text, render it with our safe-zone
+        # depth-layered kinetic title engine on the hero hook/drop shot.
+        if (plan and o.get("hook") and not o.get("no_text") and not o.get("template") and not dialogue
+                and style.get("looks", True) and os.getenv("EDITOR_KINETIC_TITLE", "1") != "0"):
+            raw_kt = re.sub(r"\s+", " ", str(o.get("hook") or "").strip())
+            if 2 <= len(raw_kt) <= 24:
+                hero_p = next(
+                    (p_ for p_ in plan[:8] if p_.get("arc_phase") in ("drop", "hook") and not p_.get("card") and float(p_.get("dur") or 0) >= 0.45),
+                    plan[0] if (not plan[0].get("card") and float(plan[0].get("dur") or 0) >= 0.45) else None,
+                )
+                if hero_p is not None and not hero_p.get("kinetic_title"):
+                    hero_p["kinetic_title"] = {
+                        "text": raw_kt.upper(),
+                        "start": 0.04,
+                        "duration": min(1.3, max(0.35, float(hero_p["dur"]) * 0.88)),
+                        "style": str(style.get("title_style") or "impact"),
+                    }
     total = sum(p["dur"] for p in plan)
     if total < 1:
         raise UserError("The video is too short to edit.")
@@ -17910,7 +18252,7 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
             sheet_=competition.critic.color_midpoint_sheet(out,entries,wd/"shots.jpg",FPS)
     except Exception as e_s:
         log("contact sheet:", e_s)
-    timeline = [{key: p.get(key) for key in ("t0","dur","src","s","span","speed","cx","cy","zoom","base","ramp","_anchor","anchor_applied","anchor_status","reveal_s","reveal_review","tin","tout","tr_in","tdir","tdir_in","tdir_out","story_phase","directed_effect","layered_treatment","layer_review")} for p in plan]
+    timeline = [{key: p.get(key) for key in ("t0","dur","src","s","span","speed","speed_curve","arc_phase","transition_in","fx_tags","cx","cy","zoom","base","ramp","_anchor","anchor_applied","anchor_status","reveal_s","reveal_review","tin","tout","tr_in","tdir","tdir_in","tdir_out","story_phase","directed_effect","layered_treatment","layer_review")} for p in plan]
     for i,(entry,shot) in enumerate(zip(timeline,plan)):
         if chosen_identity is not None:entry["selected_identity_check"]=identity_rows[i]
         if not shot.get("card") and 0 <= shot["src"] < len(ans):
@@ -20933,7 +21275,7 @@ def person_locale(name):
     _LOCALE[name] = res
     try:
         import requests
-        hdr = {"User-Agent": "editor-bot/1.0"}
+        hdr = {"User-Agent": _WIKI_UA}
         r = requests.get("https://en.wikipedia.org/api/rest_v1/page/summary/" +
                          requests.utils.quote(name.replace(" ", "_")), headers=hdr, timeout=15).json()
         qid = r.get("wikibase_item")
@@ -21020,32 +21362,89 @@ def acquisition_subject_context(name):
     return out
 
 
+def _subject_token_match(alias, text):
+    """Return ('exact'|'all'|'core'|None) for descriptive multi-word subjects.
+
+    Preserves strict exact/all-word matching for 1-2 word person names (so
+    'Ava Smith' never matches 'Ava Star'), while allowing 3+ word descriptive
+    queries like 'Audi RSQ8 Black' to match 'The New 2025 Audi RSQ8 (Black Edition)'
+    and 'URBAN AUDI RSQ8 | CINEMATIC SHOWCASE'.
+    """
+    if acquisition.name_in_text(alias, text):
+        return "exact"
+    aw = acquisition.words(alias)
+    if len(aw) < 2:
+        return None
+    tw = set(acquisition.words(text))
+    if not tw:
+        return None
+    if all(w in tw for w in aw):
+        return "all"
+    if len(aw) >= 3:
+        hits = sum(1 for w in aw if w in tw)
+        if hits >= 2 and (all(w in tw for w in aw[:2]) or hits / len(aw) >= 0.65):
+            return "core"
+    return None
+
+
+def _missing_model_token(alias, text):
+    """True when subject names a specific alphanumeric model code (e.g. RSQ8, GT3, M4, G80, C63)
+    that is absent from `text` — stops Audi Q8 / Audi R8 videos slipping into an Audi RSQ8 edit."""
+    _noise = {"4k", "8k", "2k", "60fps", "30fps", "1080p", "2160p", "1440p", "720p"}
+    req = [w for w in acquisition.words(alias)
+           if len(w) >= 2 and w not in _noise and re.search(r"[a-z]", w) and re.search(r"\d", w)]
+    if not req:
+        return False
+    tw = set(acquisition.words(text))
+    return any(w not in tw for w in req)
+
+
 def footage_relevance(e, name):
     """Metadata subject-name and channel hints. Never imply official ownership."""
     title=str(e.get("title") or "")
     hint=acquisition.channel_hint(name,e.get("channel"))
-    matched=acquisition.name_in_text(name,title)
+    tmatch=_subject_token_match(name,title)
+    matched=tmatch is not None
     if not matched and not hint:return -9.,False
     score=.75 if hint else 0.
+    if _missing_model_token(name, title):
+        score -= 3.0
     # A name only after a separator often names the soundtrack, not the image.
     first=re.split(r"\s[|●•×✦/~]\s|\s[-–—]\s|[|●•]|\(|\[|\bft\.?|\bfeat\.?",title,maxsplit=1)[0]
-    if acquisition.name_in_text(name,first):score+=2.
+    fmatch=_subject_token_match(name,first)
+    if fmatch in ("exact","all"):score+=2.
+    elif fmatch=="core":score+=1.5
     elif matched:score-=6.
     if re.search(r"(?i)\b(edit|edits|amv|compilation|tribute|mashup|fan ?made|reaction|reacts?|tiktok)\b",title):
         score-=4.
     if re.search(r"(?i)\b(song|music|audio|lyrics?|sped ?up|slowed|nightcore)\b",title) and not acquisition.name_in_text(name,first):
         score-=3.
-    if re.search(r"(?i)\b(official (music )?video|music video|live|performance|highlights|best moments|full fight|scene|trailer|rolling|night drive|cinematic|exhaust|drift|burnout|acceleration|tunnel)\b",title):
-        score+=1.
-    elif re.search(r"(?i)\b(interview|freestyle|documentary|press conference)\b",title):
-        score+=0.3
-    if re.search(r"(?i)\b(vlog|behind the scenes|shopping|unboxing|podcast|tour diary|walkaround|interior|review|test drive|pov drive|showroom|for sale|dealer)\b",title):
-        score-=0.7
+    if re.search(r"(?i)\b(official (music )?video|music video|live|performance|rolling loud|freestyle|concert|highlights|best moments|full fight|scene|trailer|rolling|night drive|cinematic|spec ad|commercial|promo|b-?roll|showcase|exhaust|drift|burnout|acceleration|tunnel)\b",title):
+        score+=1.1
+    if re.search(r"(?i)\b(b-?roll|4k|satin black|mythos black|spec ad|auditography|showcase)\b", title + " " + str(e.get("channel") or "")):
+        score+=0.85
+    if not re.search(r"(?i)\b(interview|podcast|quotes?)\b", name or ""):
+        if re.search(r"(?i)\b(interview|podcast|sits down|talks about|q&a|conversation with|behind the scenes)\b", title):
+            score-=1.4
+    if re.search(r"(?i)\b(?:car ?spotter|spotters?|spotted|supercar ?spotting|exotic ?car ?spotters?)\b", title + " " + str(e.get("channel") or "")):
+        score-=2.5
+    if re.search(r"(?i)\bmeet the\b", title):
+        score-=2.2
+    if re.search(r"(?i)(?:cars|motors|dealership|auto ?sales|car ?sales|showroom)\b", str(e.get("channel") or "")):
+        score-=1.2
+    if re.search(r"(?i)\b(vlog|behind the scenes|shopping|unboxing|podcast|tour diary|walkaround|interior|review|test drive|pov drive|first drive|owning|delivery day|i bought|picked up|bye\s+\w+|hello\s+\w+|showroom|for sale|dealer|motors|car sales)\b",title):
+        score-=2.0
+    if not re.search(r"(?i)\b(vs\.?|versus)\b", name or ""):
+        if re.search(r"(?i)\b(vs\.?|versus|drag race|comparison|shootout)\b", title):
+            score-=2.5
     # For a solo subject request, downrank 2-person collaborations so solo videos
     # rank ahead of co-starred videos where another person gets half the screen time.
     if not re.search(r"(?i)\b(feat\.?|ft\.?|&| x |vs\.?)\b", name or ""):
         if re.search(r"(?i)(\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s|\bwith\b)", title):
-            score-=0.9
+            score-=1.0
+        # Even stronger penalty when another artist precedes our subject (e.g. "Ice Spice, Central Cee")
+        if re.search(r"^\s*[A-Za-z0-9\s.'-]{2,28},\s*" + re.escape(name or ""), title, re.I):
+            score-=1.6
     # No popularity-derived identity/quality ranking. Prescreen actual visible
     # evidence instead. A matching name/label never proves channel ownership.
     return score,False
@@ -21155,7 +21554,7 @@ def wikidata_is_human(name):
     res = None
     try:
         import requests
-        hdr = {"User-Agent": "editor-bot/1.0"}
+        hdr = {"User-Agent": _WIKI_UA}
         r = requests.get("https://en.wikipedia.org/api/rest_v1/page/summary/" + requests.utils.quote(name.replace(" ", "_")),
                          headers=hdr, timeout=15).json()
         qid = r.get("wikibase_item")
@@ -21269,10 +21668,18 @@ def channel_known(name, cid):
     r = _load_mem().get(_norm(name), {}).get(cid or "-")
     if not r:
         return None
+    cname = str(r.get("name") or "")
+    is_hint = acquisition.channel_hint(name, cname)
+    is_multi_pub = bool(
+        _RX_BROADCAST.search(cname) or _RX_NEWS.search(cname)
+        or re.search(r"(?i)\b(apple music|zane lowe|rolling loud|gq|wired|vanity fair|billboard|pitchfork|xxl|no jumper|vladtv|breakfast club|drink champs|hot ones|first we feast|vevo)\b", cname)
+    )
     if r["hits"] >= 2 and r["hits"] >= 2 * r["misses"]:
-        return "theirs"
+        # Giant multi-artist broadcasters/interview channels never count as the subject's own channel
+        return "theirs" if (is_hint or not is_multi_pub) else None
     if r["misses"] >= 2 and r["misses"] >= 2 * r["hits"]:
-        return "not theirs"
+        # Never blacklist a channel whose own name matches the subject due to dark/masked clips
+        return None if is_hint else "not theirs"
     return None
 
 
@@ -21363,9 +21770,15 @@ def prescreen(cands, name, ref, progress=None, limit=16):
     downloaded here except metadata and small preview images."""
     G = np.stack(ref.get("gallery") or [ref["emb"]]) if ref is not None else None
     nn = _norm(name)
+    batch = sorted(cands, key=lambda x: -(x.get("rel") or 0))[:limit]
+    if len(batch) > 1 and os.getenv("EDITOR_PARALLEL_PRESCREEN", "1") != "0":
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(2, len(batch))) as pool:
+            metas = list(pool.map(lambda item: yt_meta(item) or {}, batch))
+    else:
+        metas = [yt_meta(item) or {} for item in batch]
     done = []
-    for e in sorted(cands, key=lambda x: -(x.get("rel") or 0))[:limit]:
-        m = yt_meta(e) or {}
+    for e, m in zip(batch, metas):
         e["meta"] = m
         cid = m.get("channel_id") or e.get("channel_id") or ""
         e["channel_id"] = cid
@@ -21377,7 +21790,7 @@ def prescreen(cands, name, ref, progress=None, limit=16):
         if e.get("official") or known == "theirs":
             R += 0.5
             why.append("their own channel" if e.get("official") else "channel proved to be theirs before")
-        elif known == "not theirs":
+        elif known == "not theirs" and not e.get("channel_hint"):
             R -= 0.3
             why.append("channel showed someone else before")
         elif _RX_NEWS.search(ch):
@@ -21399,19 +21812,57 @@ def prescreen(cands, name, ref, progress=None, limit=16):
         # metadata: source-resolved aliases only; exact token-boundary match,
         # each field contributes once, never an identity/ownership proof.
         first = re.split(r"\s[|●•×/~]\s|\s[-–—]\s|[|●•]|\(|\[|\bft\.?|\bfeat\.?", title, maxsplit=1)[0]
-        if any(acquisition.name_in_text(alias,first) for alias in aliases):
+        first_hits = [_subject_token_match(alias, first) for alias in aliases]
+        title_hits = [_subject_token_match(alias, title) for alias in aliases]
+        if any(h in ("exact", "all") for h in first_hits):
             R += 0.3
             why.append("name in title")
-        elif any(acquisition.name_in_text(alias,title) for alias in aliases):
-            R += 0.15
-            why.append("name later in title")
+        elif any(h in ("exact", "all") for h in title_hits):
+            R += 0.25 if any(h == "all" for h in title_hits) else 0.15
+            why.append("name in title" if any(h == "all" for h in title_hits) else "name later in title")
+        elif any(h == "core" for h in first_hits) or any(h == "core" for h in title_hits):
+            R += 0.25
+            why.append("core subject in title")
         if m.get("channel_is_verified"):
             R += 0.1
             why.append("verified channel")
         tags_desc = " ".join(str(t) for t in (m.get("tags") or [])) + " " + (m.get("description") or "")[:1500]
-        if any(acquisition.name_in_text(alias,tags_desc) for alias in aliases):
+        if any(_subject_token_match(alias, tags_desc) is not None for alias in aliases):
             R += 0.15
             why.append("name in tags/description")
+        # Prefer pure cinematic/showcase/official/performance sources over
+        # car-spotter compilations, dealer walkarounds, talking-head reviews,
+        # sit-down interviews, rival "vs" drag races, and co-starred uploads.
+        if re.search(r"(?i)\b(spec ad|commercial|cinematic|rolling|night drive|showcase|promo|b-?roll|4k|satin black|mythos black|auditography|official (music )?video|music video|live performance|rolling loud|freestyle|concert)\b", title + " " + ch):
+            R += 0.18
+            why.append("cinematic/showcase/performance cue")
+        if re.search(r"(?i)\b(?:car ?spotter|spotters?|spotted|supercar ?spotting|exotic ?car ?spotters?)\b", title + " " + ch):
+            R -= 0.32
+            why.append("car-spotter compilation downranked")
+        if re.search(r"(?i)\bmeet the\b", title):
+            R -= 0.25
+            why.append("meet-the vlog intro downranked")
+        if not re.search(r"(?i)\b(interview|podcast|quotes?)\b", name or "") and (
+                re.search(r"(?i)\b(interview|podcast|sits down|talks about|q&a|conversation with|behind the scenes|abcs?|hot ones|chicken shop date|autocomplete|actually me|sneaker shopping|genius verified|explains|zane lowe|ebro|breakfast club|no jumper|vladtv|drink champs|joe rogan)\b", title + " " + ch)
+                or (float(m.get("duration") or e.get("duration") or 0) >= 900
+                    and not re.search(r"(?i)\b(live @|full set|concert|rolling loud|festival|tour|live in|live at|live from)\b", title))):
+            R -= 0.35
+            why.append("sit-down interview/talk-show downranked")
+        if not re.search(r"(?i)\b(vs\.?|versus)\b", name or "") and re.search(r"(?i)\b(vs\.?|versus|drag race|comparison|shootout)\b", title):
+            R -= 0.30
+            why.append("rival comparison downranked")
+        if re.search(r"(?i)\b(review|walkaround|for sale|dealer|showroom|test drive|pov drive|first drive|i bought|picked up|bye\s+\w+|hello\s+\w+|delivery day|whatsapp)\b", title + " " + (m.get("description") or "")[:300]):
+            R -= 0.25
+            why.append("review/dealer/vlog downranked")
+        if _missing_model_token(name, title):
+            R -= 0.42
+            why.append("exact model token missing from title")
+        if re.search(r"(?i)(?:cars|motors|dealership|auto ?sales|car ?sales|showroom)\b", ch):
+            R -= 0.25
+            why.append("dealer channel downranked")
+        if not re.search(r"(?i)\b(feat\.?|ft\.?|&| x |vs\.?)\b", name or "") and re.search(r"^\s*[A-Za-z0-9\s.'-]{2,28},\s*" + re.escape(name or ""), title, re.I):
+            R -= 0.25
+            why.append("co-star lead downranked")
         # Visual identity is advisory until actual downloaded frames are checked.
         from studio import preview_evidence as pv
         thumb = _get_image(f"https://i.ytimg.com/vi/{e['id']}/hqdefault.jpg") if pv.video_id(e.get("id")) else None
@@ -21681,7 +22132,7 @@ def review_acquired_footage(rows, name, ref, human, name_only, progress=None, de
     return reviews
 
 
-def gather_footage(name, dest_dir, progress=None, n_videos=8, per_video=3, clip_len=8.0, exclude=(),
+def gather_footage(name, dest_dir, progress=None, n_videos=8, per_video=2, clip_len=8.0, exclude=(),
                    *, brief="",target_length=30.,pace=None,existing=(),analysis_memo=None,deadline=None,outcome=None,
                    platforms=None, target_vertical=False):
     """Adaptive acquisition of subject footage. Stop only on verified usable
@@ -22480,7 +22931,15 @@ def _download_moments(picks, dest_dir, name, per_video, clip_len, progress, done
             return []
         if deadline_stop():
             return []
-        requested=_requested_moments(e,m,dur,per_video,clip_len)
+        title_dl = str(m.get("title") or e.get("title") or "")
+        ch_dl = str(m.get("channel") or e.get("channel") or "")
+        _is_talk_dl = (not re.search(r"(?i)\b(interview|podcast|quotes?)\b", name or "") and (
+            re.search(r"(?i)\b(interview|podcast|sits down|talks about|q&a|conversation with|abcs?|hot ones|chicken shop|zane lowe|ebro|breakfast club|no jumper|vladtv|drink champs|joe rogan)\b", title_dl + " " + ch_dl)
+            or (dur >= 900 and not re.search(r"(?i)\b(live @|full set|concert|rolling loud|festival|tour|live in|live at|live from)\b", title_dl))))
+        _is_perf_dl = bool(re.search(r"(?i)\b(official (music )?video|music video|freestyle|live @|full set|concert|rolling loud|live performance|apple music live)\b", title_dl))
+        eff_per_video = 1 if _is_talk_dl else (max(per_video, 3) if _is_perf_dl and dur >= 60 else per_video)
+        eff_clip_len = max(clip_len, 10.0) if (_is_perf_dl and not _is_talk_dl and dur >= 60) else clip_len
+        requested=_requested_moments(e,m,dur,eff_per_video,eff_clip_len)
         if not requested:
             return []
         license_claim="".join(c if c.isprintable() else " " for c in str(m.get("license") or "")[:160]).strip()

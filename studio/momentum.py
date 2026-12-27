@@ -449,10 +449,13 @@ def parse_style_cues(text):
 
 
 def build_drop_cascade(cuts, strengths, drop_t, period, blueprint=None, duration=None, fps=60, events=()):
-    """Insert tight 1/2-beat or 1/4-beat micro-cuts right after drop_t for high-energy styles.
+    """Insert readable, intentional beat-subdivision cuts right after drop_t for high-energy styles.
 
-    Snaps micro-cuts to real audio attacks when nearby, enforces minimum
-    readable frame durations, and leaves cuts before drop_t untouched.
+    Snaps added cascade cuts to real audio attacks when nearby, enforces a
+    readable minimum shot duration (>= 0.24s for normal half-beat cascades,
+    >= 0.20s only for explicit 1/4-beat subdivisions on slow tracks) so 60fps
+    GPU whip/zoom transitions never truncate into choppy micro-blips, caps
+    added cuts so cascades stay tight, and leaves cuts before drop_t untouched.
     """
     cuts = [float(c) for c in cuts]
     strengths = [float(g) for g in strengths]
@@ -462,29 +465,37 @@ def build_drop_cascade(cuts, strengths, drop_t, period, blueprint=None, duration
         return cuts, strengths
 
     bs = (blueprint or {}).get("beat_structure") or {}
-    cascade_beats = int(bs.get("cascade_beats", 4))
+    cascade_beats = min(5, int(bs.get("cascade_beats", 4)))
     subdiv = bs.get("cascade_subdivision", 0.5)
     if cascade_beats <= 0 or not subdiv or subdiv <= 0:
         return cuts, strengths
 
-    step = float(period) * float(subdiv)
-    min_gap = max(4.0 / fps, 0.11)
+    period_f = float(period)
+    subdiv_f = float(subdiv)
+    # Normal half-beat cascades enforce >= 0.24s (cleanly readable over 0.24s GPU
+    # whip/zoom transitions). Explicit 1/4-beat on slow tracks allows >= 0.20s.
+    if subdiv_f <= 0.25 and 0.25 * period_f >= 0.20:
+        min_gap = max(4.0 / fps, 0.20)
+    else:
+        min_gap = max(4.0 / fps, 0.24, min(0.32, 0.48 * period_f))
+
+    step = period_f * subdiv_f
     if step < min_gap:
-        step = max(min_gap, float(period) * 0.5)
-    if step < min_gap:
-        return cuts, strengths
+        half_beat = period_f * 0.5
+        step = half_beat if half_beat >= min_gap else max(min_gap, period_f)
 
     total_end = float(duration) if duration is not None and np.isfinite(duration) else cuts[-1]
-    window_end = min(total_end - min_gap, cuts[-1] - min_gap, float(drop_t) + cascade_beats * float(period))
+    window_end = min(total_end - min_gap, cuts[-1] - min_gap, float(drop_t) + cascade_beats * period_f)
     if window_end <= drop_t + min_gap:
         return cuts, strengths
 
-    # Build grid of candidate micro-cut timestamps after drop_t
-    snap_rad = min(0.055, 0.35 * step)
+    # Build grid of candidate cascade cut timestamps after drop_t
+    snap_rad = min(0.055, 0.30 * step)
     valid_events = [(float(t), float(g)) for t, g in (events or ()) if np.isfinite(t) and np.isfinite(g)]
     targets = []
     t = float(drop_t) + step
     while t <= window_end + 1e-6:
+        grid_snapped = round(t * fps) / fps
         cand = t
         strength = 0.72
         nearby = [(g - 0.4 * abs(et - t) / max(1e-6, snap_rad), et, g)
@@ -495,20 +506,34 @@ def build_drop_cascade(cuts, strengths, drop_t, period, blueprint=None, duration
             strength = max(strength, min(1.0, g))
         snapped = round(cand * fps) / fps
         if drop_t + min_gap <= snapped <= window_end:
-            targets.append((snapped, strength))
+            targets.append((snapped, grid_snapped, strength))
+        elif drop_t + min_gap <= grid_snapped <= window_end:
+            targets.append((grid_snapped, grid_snapped, 0.72))
         t += step
 
     if not targets:
         return cuts, strengths
 
-    # Merge new micro-cuts into existing cuts without violating min_gap
+    # Merge new cascade cuts without violating min_gap or spamming micro-blips
+    max_added = max(2, min(5, cascade_beats))
     merged = list(zip(cuts[:-1], strengths))
     existing_times = list(cuts)
-    for snapped, g in targets:
-        if any(abs(snapped - ct) < min_gap for ct in existing_times):
+    added = 0
+    for snapped, grid_snapped, g in targets:
+        if added >= max_added:
+            break
+        chosen_t = None
+        if all(abs(snapped - ct) >= min_gap - 1e-6 for ct in existing_times):
+            chosen_t = snapped
+        elif (drop_t + min_gap <= grid_snapped <= window_end
+              and all(abs(grid_snapped - ct) >= min_gap - 1e-6 for ct in existing_times)):
+            chosen_t = grid_snapped
+            g = 0.72
+        if chosen_t is None:
             continue
-        merged.append((snapped, g))
-        existing_times.append(snapped)
+        merged.append((chosen_t, g))
+        existing_times.append(chosen_t)
+        added += 1
 
     merged.sort(key=lambda pair: pair[0])
     new_cuts = [pair[0] for pair in merged] + [cuts[-1]]

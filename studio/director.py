@@ -40,8 +40,20 @@ def tile_schema(count):
     return json_object_schema(dict(tiles=dict(type="array",minItems=count,maxItems=count,items=row)))
 
 
-def tile_prompt(count, subject_note="", reference_note=""):
+def tile_prompt(count, subject_note="", reference_note="", non_human=False):
     """Compact instructions retain all six observations and exact identity guidance."""
+    if non_human:
+        return (f"Label every one of the {count} numbered source frames for a short-form edit."
+                f"{subject_note}{reference_note} Return JSON tiles; one row per number: n,type,hype,subject,size,bad. "
+                "Type: action,celebration,closeup,face,crowd,interview,broll,scenery,text,logo,black,blurry,other. "
+                "Hype 0-10: cinematic/impressive/edit-worthy (7-10 ONLY for dramatic exterior wide/3-4/rolling/night/headlight/taillight/wheel/action shots with clean framing and zero watermarks). "
+                "This is a non-human/vehicle/object edit: subject=true ONLY "
+                "when the requested vehicle/subject itself (exterior, rolling shot, headlights, taillights, wheels, badge, action) "
+                "is clearly the visual focus. Size: big=subject fills much of picture, medium=subject clearly visible, "
+                "small=tiny/distant, none=not visible. Bad=true and subject=false for talking hosts, salesmen, dealers, "
+                "reviewers, human faces/interviews, hands holding keys, rival brands/other cars, dealership phone/channel/website watermark banners, "
+                "dashboard/infotainment/GPS navigation screens, gauges, steering wheels, empty car seats/interiors, static showroom side-mirrors, "
+                "flat cropped paint/hood panels, text screens, logos, end cards, ads, blur, black, or blank trees/sky.")
     return (f"Label every one of the {count} numbered source frames for a short-form edit."
             f"{subject_note}{reference_note} Return JSON tiles; one row per number: n,type,hype,subject,size,bad. "
             "Type: action,celebration,closeup,face,crowd,interview,broll,scenery,text,logo,black,blurry,other. "
@@ -1612,7 +1624,19 @@ class AIDirectorOrchestrator:
                 + json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
             )
             try:
-                raw = self.ask(prompt)
+                import inspect
+                _sig = inspect.signature(self.ask)
+                _params = _sig.parameters
+                _has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _params.values())
+                _ask_kw = {}
+                if _has_var_kw or "schema" in _params:
+                    _ask_kw["schema"] = schema
+                if _has_var_kw or "accept" in _params:
+                    _ask_kw["accept"] = lambda r_: validate_master_plan(
+                        r_, None, allow_flash=not no_flash, allow_glow=not no_glow,
+                        excluded_styles=excluded_ids, strict_styles=False,
+                    ) is not None
+                raw = self.ask(prompt, **_ask_kw) if _ask_kw else self.ask(prompt)
             except Cancelled:
                 raise
             except Exception:
@@ -1622,6 +1646,7 @@ class AIDirectorOrchestrator:
                 excluded_styles=excluded_ids, strict_styles=False,
             )
             if validated is not None:
+                prev_color = base_plan.get("color_direction")
                 base_plan.update(validated)
                 source = "ai_director"
                 ai_mode = "hybrid_reference_ai" if (ref_dna.get("sample_count", 0) > 0 or merged_refs) else "ai_synthesized"
@@ -1630,7 +1655,35 @@ class AIDirectorOrchestrator:
                 bp["style_label"] = validated["style_id"]
                 bp["display_name"] = " ".join(w.capitalize() for w in validated["style_id"].split("_") if w)
                 bp["synthesis_mode"] = ai_mode
-                bp["color_grade"]["look"] = validated["color_direction"]
+                new_color = validated["color_direction"]
+                bp["color_grade"]["look"] = new_color
+                # Keep continuous color_params synchronized with AI Director's chosen
+                # color_direction so a stale prior (e.g. bw_prob=0.85) never overrides it.
+                cur_cp = base_plan.get("color_params")
+                need_sync = (
+                    new_color != prev_color
+                    or (new_color != "high_contrast_bw" and isinstance(cur_cp, dict) and float(cur_cp.get("bw_prob") or 0.0) >= 0.70)
+                )
+                if need_sync:
+                    from studio import fx_engine as _fxe
+                    spec = _fxe.COLOR_GRADES.get(new_color)
+                    if isinstance(spec, dict):
+                        synced_cp = {
+                            "contrast": float(spec.get("contrast", 0.35)),
+                            "saturation": float(spec.get("saturation", 1.0)),
+                            "gamma": float(spec.get("gamma", 1.0)),
+                            "shadow_lift": float(spec.get("shadow_lift", 0.01)),
+                            "highlight_rolloff": float(spec.get("highlight_rolloff", 0.30)),
+                            "shadows_bgr": list(spec.get("shadows_bgr", (0.0, 0.0, 0.0))),
+                            "midtones_bgr": list(spec.get("midtones_bgr", (0.0, 0.0, 0.0))),
+                            "highlights_bgr": list(spec.get("highlights_bgr", (0.0, 0.0, 0.0))),
+                            "bw_prob": 0.90 if spec.get("bw") else 0.0,
+                            "halation": 0.0 if no_glow else float(spec.get("halation_strength", 0.20)),
+                            "vignette": float(spec.get("vignette_strength", 0.16)),
+                            "grain": float(spec.get("grain_strength", 0.006)),
+                        }
+                        base_plan["color_params"] = synced_cp
+                        bp["color_params"] = dict(synced_cp)
 
         # Sync restraint budget into blueprint so downstream choreography obeys it
         rb = base_plan["restraint_budget"]

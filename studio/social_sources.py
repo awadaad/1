@@ -355,25 +355,45 @@ def extract_hashtags(text: str | None) -> list[str]:
     return out
 
 
+_JUNK_AUDIO_HINT_RE = re.compile(
+    r"(?i)(?:^\s*[,;]|,.*,|\b(?:review|walkaround|interior|exterior|mansory|supersuv|unboxing|"
+    r"subscribe|channel|instagram|tiktok\.com|youtube\.com|http|www\.|compilation|episode|part \d|"
+    r"audi [rsq]+\d|bmw m\d|mercedes amg|porsche \d|lamborghini|ferrari|4k|60fps|1080p|uhd)\b)"
+)
+
+
+def _valid_audio_hint(text: str | None) -> str | None:
+    s = str(text or "").strip(" .,-–—|•")
+    if not (3 <= len(s) <= 68):
+        return None
+    if sum(c.isalpha() for c in s) < 3 or s.count(",") >= 2 or "#" in s:
+        return None
+    if _ORIGINAL_SOUND_RE.search(s) or _JUNK_AUDIO_HINT_RE.search(s):
+        return None
+    return s
+
+
 def extract_audio_hint(meta: Mapping[str, Any]) -> str | None:
-    """Extract an optional song/audio label from social metadata, ignoring original sound."""
+    """Extract an optional song/audio label from social metadata, ignoring original sound & SEO tag spam."""
     if not isinstance(meta, Mapping):
         return None
-    direct_song = str(meta.get("song") or "").strip()
-    if direct_song and not _ORIGINAL_SOUND_RE.search(direct_song):
-        return direct_song[:100]
+    direct_song = _valid_audio_hint(str(meta.get("song") or ""))
+    if direct_song:
+        return direct_song
     track = str(meta.get("track") or "").strip()
     artist = str(meta.get("artist") or meta.get("music_author") or "").strip()
     if track and not _ORIGINAL_SOUND_RE.search(track):
         combined = f"{artist} - {track}" if artist and artist.casefold() not in track.casefold() else track
-        return combined[:100]
+        valid = _valid_audio_hint(combined)
+        if valid:
+            return valid
     for field in ("description", "title"):
         raw = str(meta.get(field) or "")
         match = _SONG_RE.search(raw)
         if match:
-            cand = match.group(1).strip(" .-•|")
-            if cand and not _ORIGINAL_SOUND_RE.search(cand):
-                return cand[:100]
+            cand = _valid_audio_hint(match.group(1))
+            if cand:
+                return cand
     return None
 
 
