@@ -636,10 +636,26 @@ def frame_rms_db(a, sr, step=STEP):
 _FACE = {}
 
 
+def _bundled_vision_file(filename):
+    """Locate verified OpenCV Zoo weights from EDITOR_VISION_PACK or local Vision/ folder."""
+    candidates = []
+    pack = os.environ.get("EDITOR_VISION_PACK", "").strip()
+    if pack:
+        candidates.append(Path(pack) / filename)
+    candidates.append(Path(__file__).resolve().parent / "Vision" / filename)
+    for cand in candidates:
+        try:
+            if cand.is_file() and cand.stat().st_size > 10000:
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 def face_detector(w, h, *, download=True):
     if cv2 is None or not hasattr(cv2, "FaceDetectorYN"):
         return None
-    model = CACHE / "yunet.onnx"
+    model = _bundled_vision_file("yunet.onnx") or (CACHE / "yunet.onnx")
     if download and not model.exists():
         try:
             import requests
@@ -747,7 +763,7 @@ def face_recognizer():
     set_face_thresholds("sface")
     if cv2 is None or not hasattr(cv2, "FaceRecognizerSF"):
         return None
-    model = CACHE / "sface.onnx"
+    model = _bundled_vision_file("sface.onnx") or (CACHE / "sface.onnx")
     if not model.exists():
         try:
             import requests
@@ -796,10 +812,13 @@ def face_embeds(img, max_faces=3):
     return out
 
 
+_WIKI_UA = "EditorAI/10.0 (https://github.com/awadaad/lplplwok; personal-video-editor)"
+
+
 def _get_image(url):
     try:
         import requests
-        r = requests.get(url, headers={"User-Agent": "editor-bot/1.0"}, timeout=20)
+        r = requests.get(url, headers={"User-Agent": _WIKI_UA}, timeout=20)
         if r.ok and len(r.content) > 2000:
             return cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
     except Exception:
@@ -842,6 +861,40 @@ def save_reference_face(name, img):
     return True
 
 
+def _fetch_reference_portrait(name, expected_entity_id=None):
+    """Fetch an advisory portrait image from saved photos or Wikipedia/Wikidata for Qwen3-VL visual subject check."""
+    if not name:
+        return None
+    d = FACES_DIR / _norm(name)
+    for jpg in sorted(d.glob("*.jpg")) if d.exists() else []:
+        try:
+            img_ = cv2.imread(str(jpg))
+            if img_ is not None and img_.size > 0:
+                return img_
+        except Exception:
+            pass
+    try:
+        import requests
+        r = requests.get(
+            "https://en.wikipedia.org/api/rest_v1/page/summary/" + requests.utils.quote(name.replace(" ", "_")),
+            headers={"User-Agent": _WIKI_UA}, timeout=10,
+        ).json()
+        if (isinstance(r, dict) and r.get("type") == "standard"
+                and isinstance(r.get("title"), str) and r["title"].strip()
+                and re.fullmatch(r"Q[0-9]+", str(r.get("wikibase_item") or ""))
+                and (expected_entity_id is None or expected_entity_id == r.get("wikibase_item"))):
+            src = (r.get("thumbnail") or r.get("originalimage") or {}).get("source")
+            if src:
+                img_ = _get_image(src)
+                if img_ is not None and img_.size > 0:
+                    return img_
+    except Cancelled:
+        raise
+    except Exception:
+        pass
+    return None
+
+
 def reference_identity(name, meta, progress=None, *, trusted_thumbnail_bindings=(), expected_entity_id=None):
     """Who does the person look like? Reference faces from: photos you sent (strongest), their Wikipedia photo,
     separately reviewed exact reference thumbnails. Discovery ownership guesses never establish identity."""
@@ -868,24 +921,28 @@ def reference_identity(name, meta, progress=None, *, trusted_thumbnail_bindings=
     try:
         import requests
         r = requests.get("https://en.wikipedia.org/api/rest_v1/page/summary/" +
-                         requests.utils.quote(name.replace(" ", "_")), headers={"User-Agent": "editor-bot/1.0"},
+                         requests.utils.quote(name.replace(" ", "_")), headers={"User-Agent": _WIKI_UA},
                          timeout=15).json()
         if (isinstance(r,dict) and r.get("type")=="standard" and
                 isinstance(r.get("title"),str) and r["title"].strip() and
                 re.fullmatch(r"Q[0-9]+",str(r.get("wikibase_item") or "")) and
                 (expected_entity_id is None or expected_entity_id==r.get("wikibase_item"))):
             qid=r["wikibase_item"]
-            src=(r.get("originalimage") or r.get("thumbnail") or {}).get("source")
+            src=(r.get("thumbnail") or r.get("originalimage") or {}).get("source")
             img=_get_image(src) if src else None
             faces=face_embeds(img,2)
             if len(faces)==1:items.append((faces[0],2.0,"Wikipedia photo",img))
+            elif not faces and r.get("originalimage") and r["originalimage"].get("source") != src:
+                img=_get_image(r["originalimage"]["source"])
+                faces=face_embeds(img,2)
+                if len(faces)==1:items.append((faces[0],2.0,"Wikipedia photo",img))
     except Cancelled:raise
     except Exception:pass
     if qid:
         try:  # Same resolved QID, never the first free-text search hit.
             import requests
             cl=requests.get("https://www.wikidata.org/w/api.php",params={"action":"wbgetclaims","entity":qid,
-                             "property":"P18","format":"json"},headers={"User-Agent":"editor-bot/1.0"},timeout=15).json()
+                             "property":"P18","format":"json"},headers={"User-Agent":_WIKI_UA},timeout=15).json()
             for c_ in (cl.get("claims") or {}).get("P18",[])[:3]:
                 fn=c_["mainsnak"]["datavalue"]["value"].replace(" ","_")
                 img=_get_image("https://commons.wikimedia.org/wiki/Special:FilePath/"+requests.utils.quote(fn)+"?width=800")
@@ -4906,8 +4963,20 @@ def window_penalty(an, s, e, strict=True):
     if an.get("person_mode"):
         if "ai_subject" in an:
             subj = an["ai_subject"][i0:i1]
-            if np.nanmax(np.append(subj, -1)) == 0 and an.get("ai_face", np.zeros(1))[i0:i1].max(initial=0) > 0:
-                pen += 2.5 if an.get("ai_had_ref") else 0.8    # a close-up of somebody else
+            valid_subj = subj[~np.isnan(subj)]
+            if len(valid_subj) and float(valid_subj.max()) == 0.0:
+                # Qwen3-VL explicitly observed this window is NOT the requested
+                # subject (another person like a co-star, crowd, back of head,
+                # or unrelated hotel/street shot): reject strongly.
+                has_face = an.get("ai_face", np.zeros(1))[i0:i1].max(initial=0) > 0
+                if an.get("ai_had_ref"):
+                    pen += 4.2 if has_face else 3.2
+                else:
+                    pen += 2.8 if has_face else 2.0
+        if "ai_bad" in an:
+            bad_seg = an["ai_bad"][i0:i1]
+            if len(bad_seg) and float(np.nanmean(bad_seg)) >= 0.5:
+                pen += 3.0
         mp_ = an.get("main_pos")
         if mp_ is not None and len(an.get("rival", [])):  # someone else's face clearly bigger than theirs
             mh = np.nan_to_num(mp_[i0:i1, 2], nan=0.0)
@@ -16616,8 +16685,11 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
         release_whisper()
         try:
             _label_sigs = [dict(zip(source_indices, signatures)).get(an["source_index"]) for an in ans] if memo is not None else None
+            _ref_portrait = (o.get("_ident") or {}).get("img")
+            if _ref_portrait is None and o.get("name") and not o.get("own_footage"):
+                _ref_portrait = _fetch_reference_portrait(o["name"])
             ai_label_footage(srcs, infos, ans, o.get("topic") or o.get("name") or "", o.get("name"), progress,
-                             ref_img=(o.get("_ident") or {}).get("img"), memo=memo, signatures=_label_sigs)
+                             ref_img=_ref_portrait, memo=memo, signatures=_label_sigs)
         except Cancelled:
             raise
         except Exception as e:
@@ -16942,7 +17014,9 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                 "avg_motion": round(avg_mot, 2),
                 "speech_ratio": round(float(speech_ratio), 2),
             }
-            explicit_bp = o.get("style_archetype") or (o.get("preset") if o.get("preset") else None)
+            # Only treat preset as explicit if the USER actually requested one
+            # (never let director.suggest's coarse preset guess lock out open-ended synthesis).
+            explicit_bp = o.get("style_archetype") or (o.get("preset") if explicit_style and o.get("preset") else None)
             master_plan = ai_director.direct_master_plan(
                 subject=o.get("name") or topic or "",
                 category=style.get("_category") or category,
@@ -16964,6 +17038,40 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
             style["synthesis_mode"] = master_plan.get("synthesis_mode") or bp.get("synthesis_mode")
             style["_style_reason"] = style_reason
             style["_song_vibe"] = song_vibe
+            # Sync synthesized blueprint pacing, motion, transitions, and grading
+            # into runtime `style` BEFORE plan_montage so dynamic rap/sports/action
+            # edits never inherit a flat ballad preset from a coarse style guess.
+            if not explicit_style and not o.get("template") and not o.get("style_profile"):
+                _rb = master_plan.get("restraint_budget") or bp.get("restraint_budget") or {}
+                _ccr = clamp(float(_rb.get("clean_cut_ratio", 0.65)), 0.50, 0.90)
+                _curve = bp.get("shot_duration_curve") or {}
+                _b_med = (_curve.get("build") or (0.45, 0.65, 0.95))[1]
+                _d_med = (_curve.get("drop") or (0.30, 0.45, 0.70))[1]
+                if o.get("pace") in (None, "auto"):
+                    style["shot"] = clamp(0.55 * float(_b_med) + 0.45 * float(_d_med), 0.30, 1.35)
+                style["trans"] = clamp(1.0 - _ccr, 0.14, 0.45)
+                _srp = bp.get("speed_ramp_profile") or {}
+                _has_dynamic_ramps = any(
+                    str((v_ or {}).get("speed_curve") or "") in ("velocity_snap", "impact_ramp", "slow_to_burst", "freeze_pop")
+                    for v_ in _srp.values() if isinstance(v_, dict)
+                )
+                style["ramps"] = clamp(0.58 if _has_dynamic_ramps else 0.25, 0.0, 0.85)
+                _gfr = bp.get("glow_flash_rules") or {}
+                if not o.get("no_flash"):
+                    style["flash"] = clamp(0.32 if _gfr.get("allow_flash", True) else 0.0, 0.0, 0.55)
+                if not o.get("no_glow"):
+                    style["glow"] = clamp(float(_gfr.get("glow_strength", 0.18)), 0.0, 0.45)
+                style["shake"] = clamp(float(_gfr.get("impact_shake", 0.32)), 0.0, 0.65)
+                style["rgb"] = clamp(float(_gfr.get("chromatic_aberration", 0.24)), 0.0, 0.50)
+                _cg = bp.get("color_grade") or {}
+                if not o.get("dark_grade") and not o.get("cinematic"):
+                    _gl_pal = {
+                        "dark_aura": "dark", "opium_noir": "dark", "phonk_crush": "dark",
+                        "teal_orange": "cold", "automotive_chrome": "cold",
+                        "film_warm": "film", "clean_vivid": "film", "editorial_bw": "mono",
+                    }.get(_cg.get("look"))
+                    if _gl_pal:
+                        style["palette"] = _gl_pal
             if style.get("grade", True):
                 if o.get("dark_grade"):
                     style["grade_look"] = "dark_aura"
@@ -17066,24 +17174,50 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                 fx_res = ai_director.direct_fx_motivation(plan, style["_choreography"], master_plan)
                 style["_fx_report"] = fx_res.get("fx_report")
                 # Synchronize legacy per-shot FX fields with the Director's
-                # restraint budget so random legacy hits/transitions never
-                # stack on top of clean-cut shots.
+                # motivated choices AND restraint budget: strip unmotivated FX
+                # from hard-cut shots, AND actively apply motivated transitions,
+                # velocity ramps, flashes, and impact shakes on earned beats.
                 for idx_, p_ in enumerate(plan):
                     tags_ = set(p_.get("fx_tags") or ())
-                    tr_in_ = p_.get("transition_in")
-                    if tr_in_ in ("hard", "cut", None):
+                    tr_in_ = str(p_.get("transition_in") or "").lower()
+                    if tr_in_ in ("hard", "cut", ""):
                         p_["tin"] = None
                         if idx_ > 0:
                             plan[idx_ - 1]["tout"] = None
-                    if not ({"drop_flash", "flash"} & tags_):
+                    elif tr_in_ in ("zoom_in", "zoom_out", "zoom", "slam_zoom"):
+                        p_["tin"] = "zoom"
+                        if idx_ > 0 and p_.get("phase") in ("drop", "climax"):
+                            plan[idx_ - 1]["tout"] = "zoom"
+                    elif tr_in_.startswith("whip") or tr_in_ == "slide":
+                        p_["tin"] = "whip"
+                        if idx_ > 0 and p_.get("phase") in ("drop", "climax", "cascade"):
+                            plan[idx_ - 1]["tout"] = "whip"
+                    elif tr_in_ == "flash" and not o.get("no_flash"):
+                        p_["tin"] = "flash"
+                        p_["flash"] = True
+                    elif tr_in_ in ("blur", "dip", "spin"):
+                        p_["tin"] = tr_in_
+                    if ({"drop_flash", "flash"} & tags_) and not o.get("no_flash"):
+                        p_["flash"] = True
+                    else:
                         p_["flash"] = False
-                    if not ({"chromatic_split", "chroma_split", "chromatic"} & tags_):
+                    if {"chromatic_split", "chroma_split", "chromatic"} & tags_:
+                        p_["rgb"] = True
+                    else:
                         p_["rgb"] = False
-                    if not ({"impact_shake", "shake"} & tags_):
+                    if {"impact_shake", "shake"} & tags_:
+                        p_["impact_strength"] = max(float(p_.get("impact_strength") or 0.0), 0.72)
+                        if p_.get("zoom") in (None, "push", "pull", "static"):
+                            p_["zoom"] = "shake"
+                    else:
                         if p_.get("zoom") == "shake":
                             p_["zoom"] = "push"
                         if not p_.get("is_drop"):
                             p_["impact"] = False
+                    if ({"velocity_ramp", "speed_ramp", "twixtor_slowmo", "velocity_snap"} & tags_
+                            or (p_.get("phase") in ("drop", "climax") and style.get("ramps", 0) >= 0.35)):
+                        if not p_.get("dialogue") and not p_.get("card") and float(p_.get("dur") or 0) >= 0.35:
+                            p_["ramp"] = True
                     if not ({"aura_glow", "halation", "glow", "aura"} & tags_):
                         p_["aura"] = False
                     if not tags_ and not p_.get("is_drop"):
@@ -17116,6 +17250,50 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                 o["_review"] = review_edit(plan, ans, srcs, music, progress, style.get("_attacks", ()))
             except Exception as e_r:
                 log("edit review failed (edit kept as planned):", e_r)
+        # Never open a montage on a pitch-black or non-subject frame when a
+        # bright, high-energy confirmed-subject shot exists in the plan.
+        if (len(plan) >= 3 and not o.get("template") and not dialogue
+                and not director.explicit_chronology(o.get("_music_brief"))
+                and not plan[0].get("story_target") and not plan[0].get("card")):
+            def _shot_lum(p_):
+                an_ = ans[p_["src"]]
+                i0_ = max(0, int(p_["s"] / STEP))
+                i1_ = max(i0_ + 1, min(an_["n"], int(math.ceil((p_["s"] + p_["span"]) / STEP))))
+                lm_ = an_.get("lum")
+                return float(np.mean(lm_[i0_:i1_])) if lm_ is not None and len(lm_[i0_:i1_]) else 90.0
+            def _shot_non_subj(p_):
+                an_ = ans[p_["src"]]
+                if "ai_subject" not in an_:
+                    return False
+                i0_ = max(0, int(p_["s"] / STEP))
+                i1_ = max(i0_ + 1, min(an_["n"], int(math.ceil((p_["s"] + p_["span"]) / STEP))))
+                seg_ = an_["ai_subject"][i0_:i1]
+                v_ = seg_[~np.isnan(seg_)]
+                return bool(len(v_) and float(v_.max()) == 0.0)
+            if _shot_lum(plan[0]) < 52.0 or _shot_non_subj(plan[0]):
+                best_k = None
+                best_sc = -1e9
+                for k_ in range(1, len(plan)):
+                    q_ = plan[k_]
+                    if q_.get("card") or q_.get("dialogue") or q_.get("story_target") or _shot_non_subj(q_):
+                        continue
+                    lm_ = _shot_lum(q_)
+                    if lm_ < 65.0:
+                        continue
+                    an_ = ans[q_["src"]]
+                    if not shot_is_them(an_, q_["s"], q_["s"] + plan[0]["span"])[0]:
+                        continue
+                    if q_["s"] + plan[0]["span"] > an_["dur"] - 0.1 or not shot_is_clean(an_, q_["s"], q_["s"] + plan[0]["span"]):
+                        continue
+                    sc_ = lm_ * 0.015 + (1.5 if q_.get("face") else 0.0)
+                    if sc_ > best_sc:
+                        best_sc, best_k = sc_, k_
+                if best_k is not None:
+                    q_ = plan[best_k]
+                    for fld_ in ("src", "s", "cx", "cy", "face"):
+                        if fld_ in q_ and fld_ in plan[0]:
+                            plan[0][fld_], q_[fld_] = q_[fld_], plan[0][fld_]
+                    log(f"Hook guard: replaced dark/weak opener with bright subject shot from #{best_k}")
         if director.explicit_chronology(o.get("_music_brief")):
             story=style["_story"]=style.get("_story") or {}
             can_reorder=(not o.get("template") and not style.get("_tmpl") and not breaks and not dialogue
@@ -20832,9 +21010,17 @@ def footage_relevance(e, name):
         score-=4.
     if re.search(r"(?i)\b(song|music|audio|lyrics?|sped ?up|slowed|nightcore)\b",title) and not acquisition.name_in_text(name,first):
         score-=3.
-    if re.search(r"(?i)\b(official (music )?video|music video|live|performance|interview|freestyle|documentary|"
-                 r"behind the scenes|vlog|highlights|best moments|full fight|press conference|scene|trailer)\b",title):
+    if re.search(r"(?i)\b(official (music )?video|music video|live|performance|highlights|best moments|full fight|scene|trailer)\b",title):
         score+=1.
+    elif re.search(r"(?i)\b(interview|freestyle|documentary|press conference)\b",title):
+        score+=0.3
+    if re.search(r"(?i)\b(vlog|behind the scenes|shopping|unboxing|podcast|tour diary)\b",title):
+        score-=0.6
+    # For a solo subject request, downrank 2-person collaborations so solo videos
+    # rank ahead of co-starred videos where another person gets half the screen time.
+    if not re.search(r"(?i)\b(feat\.?|ft\.?|&| x |vs\.?)\b", name or ""):
+        if re.search(r"(?i)(\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s|\bwith\b)", title):
+            score-=0.9
     # No popularity-derived identity/quality ranking. Prescreen actual visible
     # evidence instead. A matching name/label never proves channel ownership.
     return score,False
