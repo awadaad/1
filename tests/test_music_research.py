@@ -224,3 +224,22 @@ class MusicLibrary(unittest.TestCase):
         self.assertLess(fit['impact'],0)
         self.assertLessEqual(abs(picker.preference_fit({'tags':['trap','impact']},fit)),.25)
         self.assertEqual(picker.taste_tags({'tags':['secret path','Drum and Bass','Drill']}),['drill','drum and bass'])
+
+    def test_synth_tones_in_verified_pack_do_not_trigger_lyrics_or_vocal_penalties(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)/'Tracks'
+            root.mkdir()
+            for path,known in ((root/'Sample.flac',True),(root.parent/'Sample.flac',False)):
+                path.touch()
+                mus=local_music()
+                mus['path']=str(path)
+                mus['acc']['vocal']=np.ones(4800)
+                mus['acc']['vocal_raw']=np.ones(4800)
+                research.mark_instrumental(mus,root)
+                self.assertEqual(bool(mus.get('instrumental')),known)
+                for key in ('vocal','vocal_raw'):
+                    self.assertEqual(bool(mus['acc'][key].any()),not known)
+                with patch.object(e,'AI_MODE','auto'),patch.object(e,'transcribe',return_value=([],None,None)) as asr:
+                    mus['context']=e.section_context(mus,dict(ai=True,inspire=False),{},lambda *_:None)
+                    self.assertEqual(asr.call_count,int(not known))
+                self.assertEqual(any("mid-vocal" in r['why'] for r in e.song_sections(mus,8)),not known)

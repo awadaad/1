@@ -211,3 +211,22 @@ def bonus(hints, start, length):
             total += weight * max(1.-abs(pos-.24) for pos in positions)
             why.append(desc)
     return min(1., total), why
+
+
+def mark_instrumental(music, originals):
+    """The launcher verifies the bundled instrumentals. Ignore tonal false positives only there."""
+    if not originals or not music.get("path"):
+        return
+    try:
+        path=Path(music["path"])
+        if (path.is_symlink() or not path.is_file() or
+                path.resolve(strict=True).parent != Path(originals).resolve(strict=True)):
+            return
+    except (OSError,ValueError,RuntimeError):
+        return
+    music["instrumental"]=True
+    acc=music.get("acc")
+    if acc is not None:
+        for key in ("vocal","vocal_raw"):
+            if key in acc:
+                acc[key]=np.zeros_like(acc[key])

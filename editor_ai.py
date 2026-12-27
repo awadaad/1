@@ -3654,6 +3654,7 @@ def prepare_music(path, L, max_seconds=None):
     except Exception as e_:
         log("accent map failed:", e_)
         mus["acc"] = None
+    music_research.mark_instrumental(mus, os.getenv("EDITOR_ORIGINALS_LIBRARY"))
     try:
         mus["moments"] = music_moments(mus)
         mm_ = mus["moments"]
@@ -15704,7 +15705,7 @@ def section_context(mus, opts, insp, progress, sound=None):
     repeated = music_research.recurring_sections(mus, AM_HZ)
     markers = music_research.owner_hints(mus.get("path"), mus["dur"])
     replay, status = replay_research(opts, sound, mus["dur"])
-    if not lines and AI_MODE != "off" and opts.get("ai",True) and np.any(mus["acc"]["vocal"] > .5):
+    if not lines and not mus.get("instrumental") and AI_MODE != "off" and opts.get("ai",True) and np.any(mus["acc"]["vocal"] > .5):
         try:
             words, _, _ = transcribe(mus["path"], mus["dur"], progress, vad=False)
             lines = sections.phrases(words)
@@ -17235,7 +17236,7 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
     lyr_mode_ = "full" if o.get("lyrics") == "full" else ("many" if o.get("lyrics") is True else
                                                           ("auto" if style.get("lyrics") and o.get("lyrics") is not False
                                                            else None))
-    if lyr_mode_ and music is not None and mode == "montage":
+    if lyr_mode_ and music is not None and not music.get("instrumental") and mode == "montage":
         lyric_words = song_lyrics(music, total, wd, progress,
                                   song_name=(sound or {}).get("song") if o.get("inspire") else None)
         if lyric_words and lyr_mode_ != "full":
