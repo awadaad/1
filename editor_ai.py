@@ -16427,7 +16427,12 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
     if o.get("song") and not music_path:
         progress(f"🎵 Getting your song: “{o['song']}”…", stage=True)
         try:
-            named = fetch_song(o["song"], progress)
+            allow_online_song = bool(
+                o.get("allow_online_trending", True)
+                and o.get("music_mode") != "library"
+                and os.getenv("EDITOR_ONLINE_MUSIC", "1").strip().lower() not in ("0", "off", "false")
+            )
+            named = fetch_song(o["song"], progress, allow_online=allow_online_song)
         except (UserError,subprocess.TimeoutExpired):
             progress("Requested track unavailable. No replacement will be substituted.")
     insp = None
@@ -17494,18 +17499,31 @@ LANG_NAMES = {"nl": "Dutch", "en": "English", "fr": "French", "de": "German", "e
               "bn": "Bengali", "ms": "Malay", "tl": "Tagalog", "sr": "Serbian", "hr": "Croatian", "bg": "Bulgarian"}
 
 
-def fetch_song(song, progress=None, allow_variant=None):
-    """Resolve the requested exact existing recording in the authorized library."""
+def fetch_song(song, progress=None, allow_variant=None, *, allow_online=False):
+    """Resolve the requested recording from local library first, then online via yt-dlp when allowed."""
     try:
         match=picker.exact_named(picker.library_path(CACHE),song)
     except ValueError as error:
         raise UserError(str(error)) from error
-    if not match:
-        raise UserError(f"I couldn't find the exact recording “{song}” in your authorized music library. Upload it or add it to the library.")
-    path,row=match
-    if progress:
-        progress("Using the matching authorized local recording.")
-    return dict(row,path=str(path),source="authorized local library",song=song)
+    if match:
+        path,row=match
+        if progress:
+            progress("Using the matching local recording.")
+        return dict(row,path=str(path),source="authorized local library",song=song)
+    if allow_online:
+        if progress:
+            progress(f"🎵 Downloading “{song}” via yt-dlp…")
+        fetched = picker.fetch_trending_audio(
+            {"title": song, "query": f"{song} official audio"},
+            CACHE, ytdlp_prefix=_ytdlp(), timeout=60,
+        )
+        if fetched is not None and Path(fetched).is_file():
+            try:
+                fid = picker.fingerprint(fetched)
+            except OSError:
+                fid = ""
+            return dict(title=song, artist="", path=str(fetched), source="named", song=song, id=fid)
+    raise UserError(f"I couldn't find or download “{song}”. Upload the audio file in Telegram or try another song name.")
 
 
 # ----------------------------------------------------------------------------- options text parsing
