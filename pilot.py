@@ -129,12 +129,32 @@ class PilotControl(u.Control):
                       '\nTo change builds, send /stopbot and start the desired launcher.')
 
 
+def disable_console_quick_edit():
+    """Disable Windows Console QuickEdit so accidental clicks never freeze stdout."""
+    if os.name != 'nt':
+        return False
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+        if handle in (0, -1, 0xFFFFFFFF):
+            return False
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        new_mode = (mode.value & ~0x0040) | 0x0080  # clear ENABLE_QUICK_EDIT_MODE, set ENABLE_EXTENDED_FLAGS
+        return bool(kernel32.SetConsoleMode(handle, new_mode))
+    except Exception:
+        return False
+
+
 def startup_diagnostics(data, *, out=None, **kwargs):
     """Print actionable startup checks (Python, FFmpeg/NVENC, JS runtime, Ollama, GPU VRAM, music-library)."""
     return prereq.print_startup_diagnostics(data_dir=data, out=out or u.announce, **kwargs)
 
 
 def run(home, folder, data, check_only=False):
+    disable_console_quick_edit()
     u.check(sys.version_info[:2] == (3, 12) and struct.calcsize('P') == 8,
             'Use 64-bit Python 3.12.')
     root = u.safe(home / 'EditorAI-versions')
@@ -162,6 +182,7 @@ def run(home, folder, data, check_only=False):
 
 
 if __name__ == '__main__':
+    disable_console_quick_edit()
     try:
         u.check(sys.argv[1:] in ([], ['--check'], ['--diagnostics'], ['--install-vision']),
                 'Use --check, --diagnostics or --install-vision.')

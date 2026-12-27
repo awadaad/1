@@ -22956,5 +22956,25 @@ def main():
     return 0
 
 
+def _disable_console_quick_edit():
+    """Prevent accidental clicks inside a Windows console window from freezing execution."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+        if handle in (0, -1, 0xFFFFFFFF):
+            return False
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        new_mode = (mode.value & ~0x0040) | 0x0080  # clear ENABLE_QUICK_EDIT_MODE, set ENABLE_EXTENDED_FLAGS
+        return bool(kernel32.SetConsoleMode(handle, new_mode))
+    except Exception:
+        return False
+
+
 if __name__ == "__main__":
+    _disable_console_quick_edit()
     sys.exit(main())
