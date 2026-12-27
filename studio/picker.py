@@ -439,6 +439,10 @@ def _is_generic_audio_label(title):
     cleaned = _clean_song_title(title)
     if len(cleaned) < 3:
         return True
+    if re.search(r"https?://|youtu\.be/|www\.", cleaned, re.I):
+        return True
+    if cleaned.count(",") >= 3 or (len(cleaned) > 75 and "," in cleaned):
+        return True
     if _GENERIC_AUDIO_RE.match(cleaned):
         return True
     key = normal_name(cleaned)

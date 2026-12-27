@@ -4671,6 +4671,60 @@ def validate_confirmed_plan(plan, ans):
             raise UserError("Final shot did not pass the subject identity check; trying another treatment.")
 
 
+def _shot_face_path(an, s, span):
+    """Confirmed per-frame face horizontal trajectory [(t_rel, cx)] for a shot window, or None."""
+    if not isinstance(an, dict) or an.get("person_mode") is False or span <= 0:
+        return None
+    n = int(an.get("n") or 0)
+    if n <= 0:
+        return None
+    i0 = max(0, int(math.floor(s / STEP)))
+    i1 = min(n, max(i0 + 1, int(math.ceil((s + span) / STEP)) + 1))
+    pts = []
+    mp = an.get("main_pos")
+    if mp is not None and len(mp):
+        for k in range(i0, min(i1, len(mp))):
+            cx_ = float(mp[k, 0])
+            if math.isfinite(cx_):
+                t_rel = max(0.0, min(span, (k + 0.5) * STEP - s))
+                pts.append((t_rel, cx_))
+    if not pts and not an.get("id_ref"):
+        faces = an.get("faces") or ()
+        for k in range(i0, min(i1, len(faces))):
+            f_ = faces[k]
+            if f_ and math.isfinite(float(f_[0])):
+                t_rel = max(0.0, min(span, (k + 0.5) * STEP - s))
+                pts.append((t_rel, float(f_[0])))
+    if not pts:
+        return None
+    pts.sort(key=lambda pair: pair[0])
+    dedup = []
+    for t_, x_ in pts:
+        if dedup and abs(t_ - dedup[-1][0]) < 1e-4:
+            dedup[-1] = (t_, 0.5 * (dedup[-1][1] + x_))
+        else:
+            dedup.append((t_, x_))
+    if dedup[0][0] > 1e-4:
+        dedup.insert(0, (0.0, dedup[0][1]))
+    if dedup[-1][0] < span - 1e-4:
+        dedup.append((span, dedup[-1][1]))
+    return dedup
+
+
+def attach_face_paths(plan, ans):
+    """Attach confirmed per-frame face trajectories so 9:16 crop tracks the person, not arms or empty stage."""
+    for p in plan:
+        si = p.get("src")
+        if p.get("face") and isinstance(si, int) and 0 <= si < len(ans) and not p.get("card") and not p.get("tmpl"):
+            fp = _shot_face_path(ans[si], float(p.get("s", 0.0)), float(p.get("span", p.get("dur", 0.0))))
+            if fp:
+                p["_face_path"] = fp
+            else:
+                p.pop("_face_path", None)
+        else:
+            p.pop("_face_path", None)
+
+
 def shot_is_clean(an, s, e):
     """No cut of the SOURCE video inside the shot (a music video's own edit): otherwise our one shot flashes
     into another picture for a few frames - the "glitched cuts" in the Central Cee edit."""
@@ -5087,6 +5141,11 @@ def window_penalty(an, s, e, strict=True):
             bad_seg = an["ai_bad"][i0:i1]
             if len(bad_seg) and float(np.nanmean(bad_seg)) >= 0.5:
                 pen += 3.2
+        if "ai_size" in an:
+            sz_seg = an["ai_size"][i0:i1]
+            valid_sz = sz_seg[~np.isnan(sz_seg)]
+            if len(valid_sz) and float(np.mean(valid_sz)) <= 0.65:
+                pen += 1.8
         if "ai_face" in an and an["ai_face"][i0:i1].max(initial=0) > 0.5:
             pen += 3.5
         elif len(an.get("facesize", [])) and float(an["facesize"][i0:i1].max(initial=0)) >= 0.14:
@@ -7474,8 +7533,12 @@ def plan_montage(ans, st, L, music, rng, dialogue=None):
         # beat hits inside the shot: colour<->B&W flicker, exposure blow-out, glitch, black frame, strobe
         hits = []
         alt_look = pal["alt"][0] if look == pal["base"] else pal["base"]
+        _modern_grade = bool(
+            not tmpl and not st.get("flicker") and st.get("looks", True)
+            and (st.get("color_params") or st.get("grade_look"))
+        )
         if intro:
-            if role == "build":                          # anticipation: the picture flickers on the beats into the drop
+            if role == "build" and not _modern_grade:    # legacy B&W/hikey beat flicker only when modern CUDA grade is off
                 for b in bts[::2]:
                     hits.append((b, "look", 3, alt_look))
         elif not ramp and role in ("high", "impact", "drop", "mid"):
@@ -7498,10 +7561,6 @@ def plan_montage(ans, st, L, music, rng, dialogue=None):
                             key=lambda pair:(-pair[1],pair[0]))]
                     n_h=min(n_h,len(snares))
             menu = list(st.get("hit_menu") or HIT_BY_WORLD.get(world, HIT_BY_WORLD["hype"]))
-            _modern_grade = bool(
-                not tmpl and not st.get("flicker") and st.get("looks", True)
-                and (st.get("color_params") or st.get("grade_look"))
-            )
             if _modern_grade:
                 # Modern CUDA cinema edits use crisp exposure punches instead of dated
                 # 3-frame B&W/sepia LUT flashes, epilepsy black/white strobes, or black dropouts.
@@ -9679,7 +9738,7 @@ def visual_impulses(path, a, b, fps_=30.0):
     return timing.motion_impulses(m,fps_,base=max(0.,a))
 
 
-def _motion_blobs(fl, w, h, sharp=None):
+def _motion_blobs(fl, w, h, sharp=None, cam_pan=0.0):
     """Moving regions in one camera-compensated flow field: [(cx, cy, area, energy, x0, x1)] in 0..1 units.
     With a focus map, a region's energy is scaled by how sharp it is: the subject is in focus, out-of-focus
     background drifting past (bokeh, parallax) is not a subject."""
@@ -9693,16 +9752,26 @@ def _motion_blobs(fl, w, h, sharp=None):
         a = st[k, cv2.CC_STAT_AREA]
         if a < 0.004 * w * h:
             continue
+        area_frac = a / (w * h)
+        cx_ = cen[k][0] / w
+        x0 = st[k, cv2.CC_STAT_LEFT] / w
+        x1 = x0 + st[k, cv2.CC_STAT_WIDTH] / w
+        # During camera pans / rolling tracking shots, foreground subject flow is near 0 while
+        # roadside barriers, walls, and floors rush past the left/right frame borders.
+        border_parallax = ((x0 <= 0.02 and cx_ < 0.32) or (x1 >= 0.98 and cx_ > 0.68)) and area_frac >= 0.04
+        if border_parallax and cam_pan >= 0.70:
+            continue
         sel = lab == k
         e = float(mag[sel].sum())
+        if border_parallax and cam_pan >= 0.40:
+            e *= 0.12
         shr = 1.0
         if sharp is not None:
             shr = float(sharp[sel].mean() / (np.median(sharp) + 1e-3))
             e *= float(np.clip(shr, 0.15, 3.0)) ** 1.5
             if a > 0.3 * w * h:                               # half the picture moving = the background, not a person
                 e *= 0.3
-        x0 = st[k, cv2.CC_STAT_LEFT] / w
-        out.append((cen[k][0] / w, cen[k][1] / h, a / (w * h), e, x0, x0 + st[k, cv2.CC_STAT_WIDTH] / w, shr))
+        out.append((cx_, cen[k][1] / h, area_frac, e, x0, x1, shr))
     return out
 
 
@@ -9745,6 +9814,10 @@ def pick_subject(tracks, nF, prior_cx=None, prior_w=0.0):
     active for 0.6 s, so the camera does not jump between people. Returns per-frame x (nan where no subject)."""
     # out-of-focus movement (background drifting past, bokeh) is never the subject
     tracks = [t_ for t_ in tracks if not (np.nanmedian(t_["sh"]) < 0.8 if np.any(~np.isnan(t_["sh"])) else False)]
+    if prior_cx is not None and prior_w > 0:
+        # Never let a distant waving arm, stage light, or background dancer pull a face shot off-person.
+        tracks = [t_ for t_ in tracks
+                  if abs(float(np.nanmedian(t_["x"]) if np.any(~np.isnan(t_["x"])) else t_["px"]) - float(prior_cx)) <= 0.22]
     if not tracks:
         return np.full(nF, np.nan)
     k = np.ones(11) / 11
@@ -9900,7 +9973,7 @@ def subject_path(path, s, span, prior_cx, fw_ratio, prior_w=0.0, probes=None):
             return hint
     if _DIS_TRK is None:
         _DIS_TRK = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
-    blobs_, ts, focus_x, focus_s = [], [], [], []
+    blobs_, ts, focus_x, focus_s, cam_pans = [], [], [], [], []
     isolated = []
     prev = None
     for k, g in enumerate(frames):
@@ -9912,8 +9985,11 @@ def subject_path(path, s, span, prior_cx, fw_ratio, prior_w=0.0, probes=None):
         fine = cv2.blur(np.minimum(lap_, 12), (15, 15))      # fine detail (skin, fabric), hard light edges capped
         if prev is not None:
             fl = _DIS_TRK.calc(prev, g, None)
-            fl -= np.median(fl.reshape(-1, 2), axis=0)       # camera pan / shake out
-            blobs_.append(_motion_blobs(fl, w, h, sharp))
+            cam_med = np.median(fl.reshape(-1, 2), axis=0)
+            cam_pan = float(np.linalg.norm(cam_med))
+            cam_pans.append(cam_pan)
+            fl -= cam_med                                    # camera pan / shake out
+            blobs_.append(_motion_blobs(fl, w, h, sharp, cam_pan=cam_pan))
             ts.append(k / fps_)
             hi = np.where(fine >= np.percentile(fine, 80), fine, 0).sum(0)
             focus_x.append(float((hi * np.arange(w)).sum() / max(hi.sum(), 1e-6)) / w)
@@ -9931,16 +10007,22 @@ def subject_path(path, s, span, prior_cx, fw_ratio, prior_w=0.0, probes=None):
     good = ~np.isnan(xs)
     # shallow focus with nothing sharp moving (a still face, the background drifting): frame the in-focus region
     if good.mean() < 0.3:
-        # nothing sharp is moving: frame the identified face if there is one, else the in-focus region
+        # nothing sharp is moving: frame the identified face if there is one, else only trust shallow-DOF focus
         if prior_w > 0:
             xs, good = np.full(len(ts), float(prior_cx)), np.ones(len(ts), bool)
-        else:
+        elif focus_s and float(np.median(focus_s)) >= 4.0 and abs(float(np.median(focus_x)) - 0.5) <= 0.18:
             fx = np.array(focus_x)
             if len(fx) >= 5:
                 fx = np.convolve(np.r_[[fx[0]] * 2, fx, [fx[-1]] * 2], np.ones(5) / 5, mode="valid")
             xs, good = fx, np.ones(len(fx), bool)
+        else:
+            return None
     if good.mean() < 0.3:
         return None
+    if prior_w == 0 and cam_pans and float(np.median(cam_pans)) >= 0.80:
+        # On high-pan rolling/gimbal tracking shots, reject extreme edge drift caused by scrolling roadside parallax.
+        if abs(float(np.nanmedian(xs)) - 0.5) > 0.24:
+            return None
     xs = np.interp(np.arange(len(xs)), np.where(good)[0], xs[good])       # hold through still moments / occlusion
     if len(xs) >= 7:                                       # only sustained motion moves the camera (0.5 s median)
         pad = np.r_[[xs[0]] * 3, xs, [xs[-1]] * 3]
@@ -12077,11 +12159,28 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                                 if scene_paths[key]:
                                     centers = timing.tracked_centers(scene_paths[key], tau + (p["s"]-window[0]),**geometry)
                             if centers is None:
-                                path = subject_path(srcs[p["src"]], p["s"], p["span"],
-                                                    p["cx"], raw_ratio, prior_w=0.6 if p.get("face") else 0.0,
-                                                    probes=probes if pending else None)
-                                if path:
-                                    centers = timing.tracked_centers(path, tau,**geometry)
+                                fp = p.get("_face_path") if (p.get("face") and not p.get("tmpl")) else None
+                                if fp:
+                                    lo_c = crop_left / source_width + 0.5 * raw_ratio
+                                    hi_c = (crop_left + fw) / source_width - 0.5 * raw_ratio
+                                    if lo_c > hi_c:
+                                        lo_c = hi_c = 0.5 * (lo_c + hi_c)
+                                    clamped_fp = [(t_, max(lo_c, min(hi_c, x_))) for t_, x_ in fp]
+                                    if pending:
+                                        subject_path(srcs[p["src"]], p["s"], p["span"],
+                                                     p["cx"], raw_ratio, prior_w=0.6, probes=probes)
+                                    centers = timing.tracked_centers(clamped_fp, tau, **geometry)
+                                    if H > W and len(centers) >= 4:
+                                        try:
+                                            centers = composition.spring_smooth_centers(centers, fps=FPS)
+                                        except Exception:
+                                            pass
+                                else:
+                                    path = subject_path(srcs[p["src"]], p["s"], p["span"],
+                                                        p["cx"], raw_ratio, prior_w=0.6 if p.get("face") else 0.0,
+                                                        probes=probes if pending else None)
+                                    if path:
+                                        centers = timing.tracked_centers(path, tau,**geometry)
                             if centers is not None:
                                 track_n[0] += 1
                         except Exception as ex_:
@@ -12102,11 +12201,6 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                             p.pop("reveal_s")
                         log(f"shot {pi}: {review['decision']} framing ({review['reason']})")
                 if centers is not None:
-                    if i == 0 and H > W and not p.get("tmpl") and len(centers) >= 4:
-                        try:
-                            centers = composition.spring_smooth_centers(centers, fps=FPS)
-                        except Exception:
-                            pass
                     cx = float(centers[i]) * fw
 
                 t = i / FPS
@@ -16280,7 +16374,12 @@ def music_db_record(db, evidence, subject="", category="", query="", now=None):
     now = now or time.time()
     subj = str(subject or "").strip().lower()
     for ev in evidence or []:
-        k = song_key(ev.get("song"))
+        raw_song = str(ev.get("song") or "").strip()
+        if not raw_song or re.search(r"(?i)https?://|youtu\.be/|www\.", raw_song):
+            continue
+        if raw_song.count(",") >= 3 or (len(raw_song) > 75 and "," in raw_song):
+            continue
+        k = song_key(raw_song)
         if len(k) < 3:
             continue
         r = db["songs"].setdefault(k, {"title": ev["song"], "edits": {}, "first_seen": now, "analysis": {},
@@ -16791,8 +16890,13 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                     "partial timed words" if speech_partial else "recognized words" if text[0] else "no recognized words")
                 ans[k]["words"], ans[k]["sents"], ans[k]["lang"] = text
     for i_, an in enumerate(ans):
-        an["group"] = ((o.get("src_meta") or {}).get(srcs[i_]) or {}).get("vid", srcs[i_])
-        an["broll"] = bool(((o.get("src_meta") or {}).get(srcs[i_]) or {}).get("broll"))
+        meta_i = (o.get("src_meta") or {}).get(srcs[i_]) or {}
+        grp = meta_i.get("vid")
+        if not grp:
+            m_vid = re.match(r"^([A-Za-z0-9_-]{8,16})_\d+(?:\.\d+)?_[0-9a-f]{8,16}\.", Path(srcs[i_]).name)
+            grp = m_vid.group(1) if m_vid else srcs[i_]
+        an["group"] = grp
+        an["broll"] = bool(meta_i.get("broll"))
     if o.get("name"):
         br = [i for i, an in enumerate(ans) if an["broll"]]
         main_i = [i for i, an in enumerate(ans) if not an["broll"]]
@@ -17899,6 +18003,7 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                            H > W and o["layout"] == "crop" and os.getenv("EDITOR_REVEAL", "1") != "0",
                            preferred=(style.get("_effect_plan") or {}).get("reveal"))
     validate_confirmed_plan(plan, ans)
+    attach_face_paths(plan, ans)
     render(plan, srcs, infos, wd, "audio.wav", "captions.ass" if has_ass else None, tmp_out, style,
            o["layout"], progress, fonts, breaks, titles=tfx)
     # quality control on the rendered file: frozen pictures / unplanned black -> those shots get a new moment and
@@ -18059,6 +18164,7 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                                        H>W and o["layout"]=="crop" and os.getenv("EDITOR_REVEAL","1")!="0",
                                        preferred=(style.get("_effect_plan") or {}).get("reveal"))
                 validate_confirmed_plan(plan,ans)
+                attach_face_paths(plan,ans)
                 if not director.preserves_story(prior_story,director.story_alignment(plan,style.get("_story"))):
                     raise ValueError("Narrative anchor would be lost")
                 if not director.preserves_progression(prior_order,director.source_progression(plan,style.get("_story"))):

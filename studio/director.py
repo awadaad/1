@@ -51,9 +51,10 @@ def tile_prompt(count, subject_note="", reference_note="", non_human=False):
                 "when the requested vehicle/subject itself (exterior, rolling shot, headlights, taillights, wheels, badge, action) "
                 "is clearly the visual focus. Size: big=subject fills much of picture, medium=subject clearly visible, "
                 "small=tiny/distant, none=not visible. Bad=true and subject=false for talking hosts, salesmen, dealers, "
-                "reviewers, human faces/interviews, hands holding keys, rival brands/other cars, dealership phone/channel/website watermark banners, "
+                "reviewers, human faces/interviews, hands holding keys, rival brands/other cars, wrong vehicle color when a specific color is requested, "
+                "dealership phone/channel/website/fuel-consumption/spec/subtitle text overlays, "
                 "dashboard/infotainment/GPS navigation screens, gauges, steering wheels, empty car seats/interiors, static showroom side-mirrors, "
-                "flat cropped paint/hood panels, text screens, logos, end cards, ads, blur, black, or blank trees/sky.")
+                "flat cropped paint/hood panels, empty road/highway/garage floor with no vehicle or tiny distant vehicle, text screens, logos, end cards, ads, blur, black, or blank trees/sky.")
     return (f"Label every one of the {count} numbered source frames for a short-form edit."
             f"{subject_note}{reference_note} Return JSON tiles; one row per number: n,type,hype,subject,size,bad. "
             "Type: action,celebration,closeup,face,crowd,interview,broll,scenery,text,logo,black,blurry,other. "

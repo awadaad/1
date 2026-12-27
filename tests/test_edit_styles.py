@@ -515,6 +515,15 @@ class ProDirectorAndMomentumUpgradeTests(unittest.TestCase):
             custom["shot_duration_curve"]["hook"][1] / custom["shot_duration_curve"]["drop"][1],
             1.5,
         )
+        # Modern car/dark/velocity edits must NOT use muddy cross-dissolves by default
+        self.assertEqual(custom["transition_weights"]["dissolve"], 0.0)
+        self.assertNotIn("dissolve", custom["transition_palette"].values())
+        self.assertNotIn("dissolve", custom["transition_palette"]["build"])
+        self.assertNotIn("dissolve", custom["transition_palette"]["cascade"])
+        da = edit_styles.get_blueprint("dark_aura")
+        self.assertNotIn("dissolve", da["transition_palette"]["build"])
+        self.assertNotEqual(da["transition_palette"]["breathe"], "dissolve")
+        self.assertNotEqual(da["transition_palette"]["outro_loop"], "dissolve")
 
     def test_parse_style_cues_and_moment_bias_extensions(self):
         subj, opts = momentum.parse_style_cues("Porsche GT3 car edit no flashes")

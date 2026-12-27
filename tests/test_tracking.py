@@ -60,6 +60,30 @@ class TrackingTests(unittest.TestCase):
         track = dict(e=np.ones(6),x=np.full(6,.4),sh=np.ones(6),px=.4)
         np.testing.assert_allclose(pick_subject([track],6,.4,.6),.4)
 
+    def test_face_prior_rejects_distant_distractor_and_face_path_tracks_main_pos(self):
+        from editor_ai import pick_subject, _shot_face_path, _motion_blobs
+        # A loud waving hand / stage light far from prior_cx must never pull a face shot off-person.
+        distractor = dict(e=np.full(8, 50.0), x=np.full(8, 0.80), sh=np.ones(8), px=0.80)
+        res = pick_subject([distractor], 8, prior_cx=0.30, prior_w=0.6)
+        self.assertTrue(np.isnan(res).all())
+        # Confirmed main_pos trajectory attaches smoothly across shot span.
+        mp = np.full((12, 3), np.nan)
+        mp[4] = (0.36, 0.33, 0.22)
+        mp[5] = (0.30, 0.34, 0.23)
+        mp[6] = (0.24, 0.32, 0.21)
+        an = {"n": 12, "person_mode": True, "id_ref": True, "main_pos": mp, "faces": [None] * 12}
+        fp = _shot_face_path(an, 1.0, 0.75)
+        self.assertIsNotNone(fp)
+        self.assertEqual(fp[0][0], 0.0)
+        self.assertAlmostEqual(fp[-1][0], 0.75)
+        self.assertAlmostEqual(fp[0][1], 0.36)
+        self.assertAlmostEqual(fp[-1][1], 0.24)
+        # Border-hugging high-parallax strip on a rolling camera shot is rejected as background.
+        fl = np.zeros((108, 192, 2), np.float32)
+        fl[:, 145:192, 0] = 6.0  # scrolling roadside barrier touching right border (x1=1.0)
+        blobs = _motion_blobs(fl, 192, 108, cam_pan=1.5)
+        self.assertEqual(blobs, [])
+
     def test_registration(self):
         im = np.random.default_rng(42).integers(0,255,(90,200,3),dtype=np.uint8)
         self.assertEqual(register_crop(im,im[:,50:110])[0],80)

@@ -264,12 +264,12 @@ BLUEPRINTS: dict[str, dict[str, Any]] = {
         },
         "transition_palette": {
             "default": "hard",
-            "build": ["dissolve", "hard"],
+            "build": ["hard"],
             "drop": "zoom_in",
             "cascade": ["zoom_in", "whip_left", "hard"],
-            "breathe": "dissolve",
+            "breathe": "hard",
             "climax": "zoom_in",
-            "outro_loop": "dissolve",
+            "outro_loop": "hard",
             "max_consecutive_fx_joins": 2,
         },
         "camera_grammar": {
@@ -327,7 +327,7 @@ BLUEPRINTS: dict[str, dict[str, Any]] = {
             "enabled": True,
             "match_hook_motion": True,
             "match_hook_framing": True,
-            "transition": "dissolve",
+            "transition": "hard",
             "tail_hold_s": 0.30,
             "audio_tail_crossfade_s": 0.22,
         },
@@ -1817,7 +1817,7 @@ def plan_arc_beats(
                 b_list = list(tp.get("build") or ["hard"])
                 cand_tr = str(b_list[i % len(b_list)])
                 if has_quiet_intro and cand_tr.startswith("whip_"):
-                    cand_tr = "dissolve" if bp["id"] in ("dark_aura", "cinematic_emotional") else "hard"
+                    cand_tr = "dissolve" if bp["id"] == "cinematic_emotional" else "hard"
 
             if cand_tr in ("flash", "dip"):
                 can_flash = (
@@ -3252,7 +3252,12 @@ def synthesize_custom_style(
     fx_budget = round(1.0 - clean_cut_ratio, 3)
     whip_share = fx_budget * (0.52 * ramp_intensity + 0.15)
     zoom_share = fx_budget * (0.35 * zoom_intensity + 0.15)
-    dissolve_share = fx_budget * (0.55 if (mood in ("emotional", "smooth") or energy <= 0.38) else 0.12)
+    _cat_norm = str(category or "other").strip().lower()
+    _allow_dissolve = bool(
+        mood == "emotional"
+        or (energy <= 0.35 and _cat_norm not in ("car", "automotive", "rap", "sports", "football", "basketball", "gym", "anime"))
+    )
+    dissolve_share = (fx_budget * 0.55) if _allow_dissolve else 0.0
     flash_share = 0.0 if (no_flash or max_flashes == 0) else fx_budget * (0.14 if drop_sharp >= 0.65 else 0.06)
     raw_fx_sum = max(1e-6, whip_share + zoom_share + dissolve_share + flash_share)
     scale_fx = fx_budget / raw_fx_sum
@@ -3339,10 +3344,12 @@ def synthesize_custom_style(
             "breathe": "hard", "climax": "hard", "outro_loop": "hard", "max_consecutive_fx_joins": 0,
         }
     else:
+        whip_total = transition_weights["whip_right"] + transition_weights["whip_left"]
+        zoom_total = transition_weights["zoom_in"] + transition_weights["zoom_out"]
         drop_tr = (
-            "dissolve" if transition_weights["dissolve"] >= max(transition_weights["zoom_in"], transition_weights["whip_right"])
+            "dissolve" if (_allow_dissolve and transition_weights["dissolve"] >= max(zoom_total, whip_total))
             else "flash" if (transition_weights["flash"] >= 0.08 and not no_flash and max_flashes > 0)
-            else "zoom_in" if transition_weights["zoom_in"] >= transition_weights["whip_right"]
+            else "zoom_in" if zoom_total >= whip_total
             else "whip_right"
         )
         cascade_trs = ["hard"]
@@ -3350,16 +3357,16 @@ def synthesize_custom_style(
             cascade_trs = ["whip_right", "whip_left", "hard"]
         if transition_weights["zoom_in"] >= 0.05:
             cascade_trs.append("zoom_in")
-        if transition_weights["dissolve"] >= 0.08 and drop_tr == "dissolve":
+        if _allow_dissolve and transition_weights["dissolve"] >= 0.08 and drop_tr == "dissolve":
             cascade_trs = ["hard", "dissolve"]
         bp["transition_palette"] = {
             "default": "hard",
-            "build": ["dissolve", "hard"] if drop_tr == "dissolve" else ["hard", "whip_right"] if transition_weights["whip_right"] >= 0.05 else ["hard"],
+            "build": ["dissolve", "hard"] if (_allow_dissolve and drop_tr == "dissolve") else ["hard", "whip_right"] if transition_weights["whip_right"] >= 0.05 else ["hard"],
             "drop": drop_tr,
             "cascade": cascade_trs,
-            "breathe": "dissolve" if transition_weights["dissolve"] >= 0.05 else "hard",
+            "breathe": "dissolve" if (_allow_dissolve and transition_weights["dissolve"] >= 0.05) else "hard",
             "climax": drop_tr if drop_tr != "flash" else "zoom_in",
-            "outro_loop": "dissolve" if drop_tr == "dissolve" else ("whip_right" if transition_weights["whip_right"] >= 0.05 else "hard"),
+            "outro_loop": "dissolve" if (_allow_dissolve and drop_tr == "dissolve") else ("whip_right" if transition_weights["whip_right"] >= 0.05 else "hard"),
             "max_consecutive_fx_joins": 1 if clean_cut_ratio >= 0.76 else 2,
         }
 
