@@ -83,7 +83,7 @@ def file_issue(err):
     return 'Filesystem error. Check free space, write access and file locks, then retry.'
 
 
-LAUNCHER='10.0.1-dev'
+LAUNCHER='10.0.2-dev'
 WINDOWS=os.name=='nt'
 
 

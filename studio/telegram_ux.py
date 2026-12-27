@@ -50,9 +50,11 @@ def parse_ux_callback(data):
                 return ('setting',(key,CHOICES[key][int(index)]))
     if re.fullmatch('ui:cancel:[a-f0-9]{32}',data):
         return ('cancel',{'job_id':data.rsplit(':',1)[1]})
-    match=re.fullmatch(r'ui:(fast|smooth|flip|[1-5]):([a-zA-Z0-9_-]{1,44})',data)
+    match=re.fullmatch(r'ui:(fast|smooth|flip|why|[1-5]):([a-zA-Z0-9_-]{1,44})',data)
     if match:
         kind,oid=match.groups()
+        if kind=='why':
+            return ('why',dict(oid=oid))
         if kind.isdigit():
             return ('rate',dict(oid=oid,stars=int(kind)))
         changes={'fast':dict(pace='fast'),'smooth':dict(style='smooth'),'flip':dict(flip_format=True)}
@@ -111,5 +113,92 @@ def build_delivery_keyboard(oid,has_hq_link=False,hq_size_mb=None,include_remixe
         rows.append([button(t,f'ui:{a}:{oid}') for a,t in [('fast','Faster'),('smooth','Smooth'),('flip','Flip aspect')]])
     if include_ratings and not rated_stars:
         rows.append([button(f'{n} ★',f'ui:{n}:{oid}') for n in range(1,6)])
-    rows.append([button('Another version','again:'+oid),button('Delete','del:'+oid)])
+    rows.append([button('Why this edit?', 'ui:why:'+oid),button('Another version','again:'+oid),button('Delete','del:'+oid)])
     return dict(inline_keyboard=rows)
+
+
+def remix_settings(previous, action, rendered_format):
+    """Persist only validated one-tap choices. Never edit the user's song or subject string."""
+    result = {}
+    if isinstance(previous, dict):
+        for key, allowed in (("pace", ("fast",)), ("style", ("smooth",)), ("format", ("vertical","landscape"))):
+            if previous.get(key) in allowed:
+                result[key] = previous[key]
+    if action.get("flip_format") is True:
+        result["format"] = "landscape" if rendered_format=="vertical" else "vertical"
+    if action.get("pace") == "fast":
+        result["pace"] = "fast"
+    if action.get("style") == "smooth":
+        result["style"] = "smooth"
+    return result
+
+
+def apply_remix(options, requested):
+    overrides=remix_settings(requested,{},None)
+    for k in ("format", "pace"):
+        if k in overrides:
+            options[k]=overrides[k]
+    if overrides.get("style") == "smooth":
+        for key in ("style_profile","template","ref_style","dark_grade","aura_on","fx3d_on","flicker"):
+            options.pop(key,None)
+        options.update(intent="smooth",preset="cinematic",style_archetype="cinematic_emotional",
+                       no_flash=True,no_glow=True,mode="montage",cinematic=True)
+    return options
+
+
+def explain_edit(result, sample_rate=48000):
+    """A compact receipt generated from the winning render, without source paths or private prompts."""
+    def readable(value):
+        return " ".join(str(value).replace("_"," ").split())[:110]
+    plan = result.get("creative_plan") or {}
+    comp = result.get("competition") or {}
+    metrics = comp.get("metrics") or {}
+    sound = result.get("sound") or {}
+    lines = ["Why this edit"]
+    treatment=plan.get("treatment") or result.get("style_name")
+    if treatment:
+        parts = [readable(treatment).title()]
+        if result.get("creative_category") and result["creative_category"]!="other":
+            parts.append(readable(result["creative_category"]))
+        if plan.get("approach"):
+            parts.append(readable(plan["approach"])+" opening")
+        lines.append(" · ".join(parts))
+    signals = next((r.get("signals",{}) for r in plan.get("shortlist") or []
+                    if isinstance(r,dict) and r.get("key")==treatment), {})
+    labels = {"category":"subject category","song":"music","movement":"footage motion",
+              "preset":"style choice","direction":"energy curve","rating":"your ratings",
+              "reference":"reference edits","brief":"your brief","mood":"mood"}
+    reasons=[label for k,label in labels.items() if isinstance(signals.get(k),(float,int)) and signals[k]>0]
+    if reasons:
+        lines.append("Matched "+", ".join(reasons[:5])+".")
+    if plan.get("brand_hold_s"):
+        lines.append(f"Brand close held for {plan['brand_hold_s']:.1f}s.")
+    if sound:
+        item=readable(sound.get("title") or "Selected recording")
+        start=(result.get("excerpt") or {}).get("start_sample")
+        if type(start) is int:
+            item+=f" from {start/sample_rate:.3f}s"
+        lines.append(item)
+        details = []
+        if sound.get("auditions"):
+            details.append(f"{len(sound['auditions'])} auditions")
+        if sound.get("windows_compared"):
+            details.append(f"{sound['windows_compared']} windows")
+        stats = sound.get("research") or {}
+        for k,label in (('repeats','repeated sections'),('references','timing references'),('markers','hook markers'),
+                        ('replay_peaks','replay peaks'),('lyric_cues','lyric cues')):
+            if stats.get(k):
+                details.append(f"{stats[k]} {label}")
+        if details:
+            lines.append(" · ".join(details))
+        if sound.get("section_reason") or sound.get("why"):
+            lines.append(readable(sound.get("section_reason") or sound["why"]))
+        if (metrics.get("soundtrack") or {}).get("verified") is True:
+            lines.append("Verified the selected audio against the export.")
+        elif result.get("degraded"):
+            lines.append("Audio verification incomplete. Review the export.")
+    if comp.get("trials"):
+        lines.append(f"{comp['trials']} completed render(s) · selected version {comp.get('winner',0)+1}")
+    if metrics.get("lufs") is not None and metrics.get("true_peak") is not None:
+        lines.append(f"{metrics['lufs']:.1f} LUFS · {metrics['true_peak']:.1f} dBTP")
+    return "\n".join(lines)[:1500]

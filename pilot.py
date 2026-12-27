@@ -16,7 +16,9 @@ from publish_review import FILES
 
 
 # Optional, read-only media pack. The verified source snapshot pins every byte.
-ORIGINALS = {'Current.flac': 'f745388cefa0b641300484c9826f77864fc85ec656b955cf7b419f34c0b8d2c6',  # pragma: allowlist secret
+ORIGINALS = {'Breakaway.flac': '6f94fa61b6a814b20f49fa3bef1fa4da8ecf0ed5f3e7f71fffbe2a95d2090007',  # pragma: allowlist secret
+ 'Breakaway.flac.json': 'b450bced5111859328a3b98c6c4c73a59196d39661649faf7c326adf13eecff0',  # pragma: allowlist secret
+ 'Current.flac': 'f745388cefa0b641300484c9826f77864fc85ec656b955cf7b419f34c0b8d2c6',  # pragma: allowlist secret
  'Current.flac.json': '97ee7fdf79cf25bfb42c5d375befe67ae6f432d030eba3fc2d4bf7a7db3b1042',  # pragma: allowlist secret
  'Facet.flac': 'ea22b62dab780094123d9d4040a99b04c85641a7fbca27111ef980b93ae6cf8c',  # pragma: allowlist secret
  'Facet.flac.json': 'd6f7c7d82ee29bcffd3c1885978c636342c14cb1702115abbfef7ba35ac0d67b',  # pragma: allowlist secret

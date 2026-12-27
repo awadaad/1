@@ -1,5 +1,7 @@
 """Authorized local music audition and excerpt ranking (no external audio acquisition)."""
 import hashlib
+from functools import lru_cache
+import unicodedata
 import json
 import math
 import os
@@ -78,7 +80,73 @@ def library_path(cache):
 
 
 def normal_name(value):
-    return " ".join(re.findall(r"[^\W_]+",str(value).casefold()))
+    return " ".join(re.findall(r"[^\W_]+",unicodedata.normalize("NFKC",str(value)).casefold()))
+
+
+@lru_cache(maxsize=5000)
+def _audio_tags(path, size, modified, changed):
+    """Read library metadata without decoding or retaining audio and cover art."""
+    try:
+        from mutagen import File
+        file=File(path,easy=True)
+        if not file or not file.tags:
+            return "", "", ()
+        def values(name):
+            raw=file.tags.get(name,[])
+            raw=getattr(raw,"text",raw)
+            if isinstance(raw,str):
+                raw=[raw]
+            return tuple(" ".join(x.split())[:160] for x in raw[:8] if isinstance(x,str) and x.strip())
+        title=values("title") or values("TIT2")
+        artist=values("artist") or values("TPE1")
+        genre=values("genre") or values("TCON")
+        return next(iter(title),""),next(iter(artist),""),genre
+    except Exception:
+        # Metadata is optional. Corrupt tags must not take down the entire library.
+        return "", "", ()
+
+
+_STYLE_WORDS = frozenset(GENRES + ("luxury","minimal","quiet","emotional","legacy","build","smooth",
+    "flow","house","funk","impact","aggressive","sports","industrial","dark","dance","drill","pop"))
+
+
+def taste_tags(row):
+    """Only store a fixed music vocabulary in feedback, never folder names or free text."""
+    tags = row.get("tags")
+    if not isinstance(tags,(list,tuple)):
+        return []
+    text=" "+normal_name(" ".join(x for x in tags[:24] if isinstance(x,str)))+" "
+    return sorted(word for word in _STYLE_WORDS if " "+word+" " in text)
+
+
+def music_preferences(rated, category):
+    """Small deviations from this chat's usual rating, conditioned on the subject category."""
+    relevant=[]
+    for row in rated:
+        if (row.get("category")!=category or type(row.get("rating")) is not int or
+                not 1<=row["rating"]<=5 or not isinstance(row.get("music_tags"),list)):
+            continue
+        tags={tag for tag in row["music_tags"] if isinstance(tag,str) and tag in _STYLE_WORDS}
+        if tags:
+            relevant.append((row["rating"],tags))
+    if len(relevant)<8:
+        return {}
+    baseline=sum(v for v,_ in relevant)/len(relevant)
+    result={}
+    for tag in _STYLE_WORDS:
+        values=[v for v,tags in relevant if tag in tags]
+        if len(values)>=4 and len(relevant)-len(values)>=3:
+            delta=sum(v-baseline for v in values)/(5+len(values))
+            if abs(delta)>.08:
+                result[tag]=round(min(.25,max(-.25,.25*delta)),3)
+    return result
+
+
+def preference_fit(row, preferences):
+    if not preferences:
+        return 0.
+    weights=[preferences[tag] for tag in taste_tags(row) if tag in preferences]
+    return sum(weights)/len(weights) if weights else 0.
 
 
 def inventory(root):
@@ -97,12 +165,13 @@ def inventory(root):
                     continue
                 stat=path.stat()
                 if not 0<stat.st_size<=512*1024*1024: continue
-                row=dict(title=path.stem,artist="",tags=[str(path.parent.relative_to(root))],
+                title,artist,genre=_audio_tags(str(path.resolve()),stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns)
+                row=dict(title=title or path.stem,artist=artist,tags=[str(path.parent.relative_to(root)),*genre],
                          source="authorized local library",filename=path.name)
                 sidecar=path.with_suffix(path.suffix+".json")
                 if sidecar.is_file() and not sidecar.is_symlink() and sidecar.stat().st_size<=16384:
                     try: meta=json.loads(sidecar.read_text(encoding="utf-8"))
-                    except (OSError,ValueError,TypeError): meta={}
+                    except (OSError,ValueError,TypeError,RecursionError): meta={}
                     if isinstance(meta,dict):
                         for k in ("title","artist"):
                             if isinstance(meta.get(k),str) and meta[k].strip(): row[k]=meta[k][:160]
@@ -124,8 +193,17 @@ def exact_named(root, name):
     key=normal_name(name)
     found={}
     for path,row in inventory(root):
-        names={normal_name(path.stem),normal_name(row["title"]),
-               normal_name(row["artist"]+" "+row["title"])}
+        filename=normal_name(path.stem)
+        title,artist=normal_name(row["title"]),normal_name(row["artist"])
+        versions={"remix","mix","slowed","reverb","sped","live","demo","instrumental","acoustic",
+                  "nightcore","cover","karaoke","remaster","remastered","extended","edit","version"}
+        # Metadata copied from a plain studio recording must not erase a filename's version.
+        extra_versions=(set(filename.split())-set((artist+" "+title).split())) & versions
+        names={filename}
+        if not extra_versions:
+            names.add(title)
+            if artist:
+                names.update((artist+" "+title,title+" by "+artist))
         if not key or key not in names: continue
         try:
             digest=fingerprint(path)
@@ -275,7 +353,8 @@ def audition(items,profile,trends,seconds,avoid,prepare,fit,style):
             affinity=max((.55/(i+1) for i,g in enumerate(profile['genres']) if g in context),default=0)
             tag_match=len(set(normal_name(context).split()).intersection(profile.get('intent_tags',())))
             fit_tag=min(.85,tag_match*.28)
-            value=quality+affinity+fit_tag+trend_fit(context,trends)-delta/55
+            taste=preference_fit(item,style.get("music_preferences"))
+            value=quality+affinity+fit_tag+trend_fit(context,trends)-delta/55+taste
             if not math.isfinite(value):
                 report.append(dict(title=item['title'],id=item['id'],status="rejected: invalid section score"))
                 continue
@@ -286,7 +365,8 @@ def audition(items,profile,trends,seconds,avoid,prepare,fit,style):
             shown_bpm=None if unmetered else round(bpm)
             report.append(dict(title=item['title'],id=item['id'],status='auditioned',score=round(value,3),
                                fit=dict(music=round(float(quality),3),genre=round(affinity,3),brief=round(fit_tag,3),
-                                        tempo_distance=round(delta,2),recent=item['id'] in avoid[-6:]),
+                                        tempo_distance=round(delta,2),recent=item['id'] in avoid[-6:],
+                                        **(dict(feedback=round(taste,3)) if taste else {})),
                                confidence=confidence,start=section['start'],bpm=shown_bpm,
                                reason=section.get('why',''),**evidence))
             if best is None or value>best[0]:
@@ -316,7 +396,8 @@ def pick(cache,wd,brief,motion,ref_bpm,trends,seconds,avoid,online,prepare,fit,s
         text=' '.join(map(str,(row['title'],row['artist'],row['tags']))).casefold()
         style_matches=set(normal_name(text).split()).intersection(profile.get('intent_tags',()))
         return (sum(1/(i+1) for i,g in enumerate(profile['genres']) if g in text)
-                +min(.85,len(style_matches)*.28)+trend_fit(text,trends))
+                +min(.85,len(style_matches)*.28)+trend_fit(text,trends)
+                +preference_fit(row,(style or {}).get("music_preferences")))
     ranked=sorted(rows,key=relevance,reverse=True)
     # Audition budgets count distinct recording bytes, not filenames.
     # Otherwise duplicate aliases of one recent/unusable recording can

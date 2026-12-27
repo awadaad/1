@@ -1,4 +1,4 @@
-# EditorAI 10.0.1 Director preview for Windows
+# EditorAI 10.0.2 Director preview for Windows
 
 [Start here](START_HERE.md) for the pilot, music library and local campaigns.
 
@@ -18,7 +18,7 @@ for progress and `/stopbot` before switching back to the managed launcher.
 The pilot runs in the foreground without GitHub sign-in or release discovery.
 `/versions` reports its manifest ID. Version switches are disabled in this
 mode. Each distinct manifest creates a separate runtime. This snapshot reports
-engine 10.0.1-dev. Checksums detect damaged files and do not authenticate the
+engine 10.0.2-dev. Checksums detect damaged files and do not authenticate the
 download. Use an unmodified trusted ZIP. Engine/version readiness is distinct
 from actual owner GPU/Telegram execution and expert-human preference.
 
@@ -28,9 +28,13 @@ and renders two synthetic cuts with AI off. It does not contact Telegram.
 
 ## What this preview includes
 
+- Send `CIRCA 15s song: Current` to let the editor select a section. Use `CIRCA song: Current 0:05–0:20` to fix the exact 15-second range. Tap **Why this edit?** on the returned video to see the winning render and available audio checks.
+- Named recordings support embedded title, artist and genre fields, sidecar hook times and timed lyrics. [Timing research and privacy](START_HERE.md#music-and-timing) explains optional public metadata queries.
+- For product campaigns, the editor can assign distinct shots to the measured music grid and set approved copy in open space beside the product.
+
 - The director ranks 20 treatments against the message, footage, music and past ratings. Explicit preset, song and time choices have priority.
 - The edit competition checks decoded audio, video, shot timing, source evidence and the opening picture. The local visual comparison requires a working model. The checks cannot certify that an ad will outperform a human editor.
-- Four original tracks are included in the Windows release asset. Audio for music selection comes from local recordings and owner uploads. YouTube discovery is available for footage. TikTok and Instagram discovery in this build use a local, authorized catalog.
+- The complete preview ZIP contains five original recordings in `Tracks`. Audio for music selection comes from local recordings and owner uploads. YouTube discovery is available for footage. TikTok and Instagram discovery in this build use a local, authorized catalog.
 - One-message product campaigns support approved copy, local footage and shot roles. The Telegram menu controls format, music and the number of renders. Ratings bind to a delivered preview.
 
 The sections below also document older managed builds. For this preview, follow [START_HERE.md](START_HERE.md) and run **start_v10.bat**.

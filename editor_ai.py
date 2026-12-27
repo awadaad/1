@@ -31,7 +31,7 @@ if hasattr(sys.stdout,"reconfigure"):
     sys.stdout.reconfigure(errors="backslashreplace")
 
 import numpy as np
-from studio import campaign, composition, sections, picker, timing, tracking, competition, momentum, director, references, titles as title_guard, score as soundtrack, social_sources, fx_engine, gpu_compositor, sound_design, edit_styles, telegram_ux
+from studio import campaign, composition, sections, music_research, picker, timing, tracking, competition, momentum, director, references, titles as title_guard, score as soundtrack, social_sources, fx_engine, gpu_compositor, sound_design, edit_styles, telegram_ux
 from studio.runtime import fetch_asset, verified_segmentation_bytes
 from studio.analysis_memo import AnalysisMemo, SourceChanged, stat_signature
 from studio.jobs import JobJournal,JobPersistenceError,AlbumPersistenceError
@@ -57,7 +57,7 @@ CFG_PATH = CACHE / "config.json"
 for _d in (CACHE, WORK, LAST, OUT_DIR, INBOX):
     _d.mkdir(parents=True, exist_ok=True)
 
-VERSION = "10.0.1-dev"                      # shown by /version and in the "online" message
+VERSION = "10.0.2-dev"                      # shown by /version and in the "online" message
 W, H, SR = 1920, 1080, 48000             # changed per edit by set_format()
 FPS = int(os.environ.get("EDITOR_FPS", "60"))   # 60 fps: smooth speed ramps and slow motion (30 = faster render)
 FORMATS = {"landscape": (1920, 1080), "vertical": (1080, 1920)}
@@ -2627,20 +2627,37 @@ def _dl_error(stderr):
         log("download error:", lines[-1].strip()[:220])
 
 
+class SearchUnavailable(list):
+    """Empty results with a safe service status for this search only."""
+    def __init__(self,reason):
+        super().__init__()
+        self.reason=reason
+
+
+def discovery_issue(stderr):
+    text=_remote_error_text(stderr)
+    if re.search(r"(?i)proxyerror|tunnel connection failed|unable to connect to proxy",text):
+        return "The network proxy blocked the YouTube search."
+    if _remote_error_kind(text) in ("source_block","service_block"):
+        return "YouTube restricted this search. No browser credentials were used."
+    if re.search(r"(?i)failed to resolve|name resolution|network is unreachable|connection refused|timed out|certificate verify failed",text):
+        return "Could not reach YouTube from this computer."
+    return None
+
+
 def _search(query, n=20, site="yt", *, deadline=None):
     if _remote_deadline_expired(deadline):
         return []
     if site in ("tiktok", "instagram", "ig"):
         try:
-            prefix = _ytdlp()
             if deadline is not None:
                 _remote_cancel_check()
                 if _remote_deadline_expired(deadline):
                     return []
             if site == "tiktok":
-                rows = social_sources.search_tiktok(query, limit=n, ytdlp_prefix=prefix, timeout=60, deadline=deadline)
+                rows = social_sources.search_tiktok(query, limit=n, timeout=60, deadline=deadline)
             else:
-                rows = social_sources.search_instagram(query, limit=n, ytdlp_prefix=prefix, timeout=60, deadline=deadline)
+                rows = social_sources.search_instagram(query, limit=n, timeout=60, deadline=deadline)
             return [dict(r, site=("tiktok" if site == "tiktok" else "instagram")) for r in (rows or []) if isinstance(r, dict)]
         except Cancelled:
             raise
@@ -2654,32 +2671,48 @@ def _search(query, n=20, site="yt", *, deadline=None):
             _remote_cancel_check()
             if _remote_deadline_expired(deadline):
                 return []  # Local setup consumed the remaining acquisition budget.
-        p = sh(prefix + ["--flat-playlist", "-J", *extra, target], timeout=120)
-        j = json.loads(p.stdout.decode("utf-8", "replace") or "{}")
+        budget = 120 if deadline is None else min(120, deadline-time.monotonic())
+        if budget <= 0:
+            return []
+        p = sh(prefix + ["--flat-playlist", "--simulate", "--skip-download", "--socket-timeout","8",
+                         "--extractor-retries","0","--retries","0", "-J", *extra, target], timeout=budget)
+        issue = discovery_issue(getattr(p,"stderr",b""))
+        try:
+            j = json.loads(p.stdout.decode("utf-8", "replace") or "{}")
+        except (ValueError,TypeError):
+            return SearchUnavailable(issue) if issue else []
     except Cancelled:
         raise
+    except subprocess.TimeoutExpired:
+        return SearchUnavailable("YouTube search timed out.")
     except Exception:
         return []
-    if not isinstance(j, dict):
-        return []
+    if not isinstance(j, dict) or not isinstance(j.get("entries"),list):
+        return SearchUnavailable(issue) if issue else []
     out = []
     for e in j.get("entries") or []:
-        if not e or not e.get("id"):
+        if not isinstance(e,dict) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}",str(e.get("id") or "")):
+            continue
+        try:
+            duration = float(e.get("duration") or 0)
+            if not math.isfinite(duration) or duration<0:
+                continue
+        except (ValueError,TypeError,OverflowError):
             continue
         url = e.get("url") or e.get("webpage_url") or ""
         if site == "yt":
             url = f"https://www.youtube.com/shorts/{e['id']}"
         # YouTube search results often lack the channel NAME now: fall back to the @handle / channel link, otherwise
         # the creator's own videos look "not about" them
-        handle = e.get("uploader_id") or e.get("channel_handle") or ""
+        handle = str(e.get("uploader_id") or e.get("channel_handle") or "")
         if not handle:
-            m_ = re.search(r"/(@[\w.\-]+)", e.get("channel_url") or e.get("uploader_url") or "")
+            m_ = re.search(r"/(@[\w.\-]+)", str(e.get("channel_url") or e.get("uploader_url") or ""))
             handle = m_.group(1) if m_ else ""
-        out.append({"id": e["id"], "url": url, "title": e.get("title") or "", "views": e.get("view_count") or 0,
-                    "channel": e.get("channel") or e.get("uploader") or handle.lstrip("@") or "",
+        out.append({"id": e["id"], "url": url, "title": str(e.get("title") or "")[:400], "views": e.get("view_count") if type(e.get("view_count")) is int else 0,
+                    "channel": str(e.get("channel") or e.get("uploader") or handle.lstrip("@") or "")[:180],
                     "channel_id": e.get("channel_id") or "",
-                    "duration": float(e.get("duration") or 0), "site": site})
-    return out
+                    "duration": duration, "site": site})
+    return SearchUnavailable(issue) if not out and issue else out
 
 
 SONG_RE = re.compile(r"(?i)(?:song|music|sound|audio|track|🎵|🎶)\s*[:\-–]\s*([^\n#|]{3,80})")
@@ -3122,9 +3155,9 @@ CATEGORY_RE = [
                  r"\bwinger\b|goalkeeper|midfielder|\bdefender\b"),
     ("rap", r"\brap(?:per|pers)?\b|hip.?hop|\btrap\b|\bgrime\b|\bmc\b|\bphonk\b"),
     ("performance", r"\b(?:singer|songwriter|musician|vocalist|concert|live performance|music video)\b"),
-    ("fashion", r"\b(?:apparel|runway|streetwear|fashion|couture|sneakers?|designer bags?)\b"),
-    ("technology", r"\b(?:smartphones?|phones?|laptops?|gaming pc|wearable|headphones?|earbuds?|gpu|iphone|smartwatch)\b"),
-    ("product", r"\b(?:fragrance|perfume|wristwatch|jewelry|jewellery|skin care|skincare|cosmetics|product demo)\b"),
+    ("fashion", r"\b(?:apparel|runway|streetwear|fashion|couture|sneakers?|air jordan|air max|designer bags?)\b"),
+    ("technology", r"\b(?:smartphones?|phones?|laptops?|gaming pc|wearable|headphones?|earbuds?|gpu|iphone|smartwatch|macbook|pixel phone|galaxy s[0-9]+|ipad|playstation|xbox)\b"),
+    ("product", r"\b(?:fragrance|perfume|wristwatch|luxury watch|watch ad|timepiece|watchmaking|jewelry|jewellery|skin care|skincare|cosmetics|product demo)\b"),
     ("dance", r"\b(?:dance|dancer|choreography|choreographer|ballet)\b"),
 ]
 
@@ -6375,34 +6408,57 @@ def feedback_record(entry):
     return True
 
 
-def feedback_rows():
-    rows = []
+def viewer_key(chat):
+    return hashlib.sha256(str(chat).encode()).hexdigest()
+
+
+def feedback_rows(viewer=None):
+    """Join ratings to their original edit, with optional strict chat scoping."""
+    edits = {}
     try:
-        for ln in FEEDBACK_PATH.read_text("utf-8").splitlines():
-            try:
-                rows.append(json.loads(ln))
-            except Exception:
-                pass
-    except Exception:
+        with FEEDBACK_PATH.open(encoding="utf-8",errors="replace") as stream:
+            for ln in stream:
+                if len(ln)>131072:
+                    continue
+                try:
+                    row = json.loads(ln)
+                except (ValueError,RecursionError):
+                    continue
+                if not isinstance(row,dict):
+                    continue
+                key = row.get("edit")
+                if not isinstance(key,str) or not key or len(key)>200:
+                    continue
+                if row.get("kind")=="edit":
+                    if viewer is not None and row.get("viewer")!=viewer:
+                        continue
+                    row.pop("rating",None)
+                    if not isinstance(row.get("transitions"),dict):
+                        row["transitions"]={}
+                    edits[key]=row
+                elif row.get("kind")=="rating" and key in edits:
+                    value = row.get("rating")
+                    if (row.get("viewer") is not None and row["viewer"]!=edits[key].get("viewer")):
+                        continue
+                    if type(value) is int and 1<=value<=5:
+                        edits[key].update(rating=value,notes=str(row.get("notes") or "")[:250])
+    except OSError:
         pass
-    edits = {r["edit"]: r for r in rows if r.get("kind") == "edit" and r.get("edit")}
-    for r in rows:
-        if r.get("kind") == "rating" and r.get("edit") in edits:
-            edits[r["edit"]]["rating"] = r.get("rating")
-            edits[r["edit"]]["notes"] = r.get("notes", "")
     return list(edits.values())
 
 
-def feedback_weights(min_n=8):
-    """Per transition type: how the user rated edits that used it a lot, against their average rating. Only
-    once a type appears in >= min_n rated edits (no learning from 2 examples); scaled within 0.6-1.4."""
-    rated = [r for r in feedback_rows() if isinstance(r.get("rating"), (int, float))]
+def feedback_weights(min_n=8, *, viewer=None, rows=None):
+    """Only steer frequently used joins with ratings from the same chat."""
+    if rows is None:
+        rows = feedback_rows(viewer) if viewer is not None else []
+    rated = [r for r in rows if type(r.get("rating")) is int and 1<=r["rating"]<=5]
     if len(rated) < min_n:
         return {}
     avg = float(np.mean([r["rating"] for r in rated]))
     out = {}
     for lab in REF_TRANS:
-        use = [r for r in rated if (r.get("transitions") or {}).get(lab, 0) >= 2]
+        use = [r for r in rated if isinstance(r.get("transitions"),dict)
+               and type(r["transitions"].get(lab)) is int and r["transitions"][lab]>=2]
         if len(use) >= min_n:
             out[lab] = float(clamp(1.0 + 0.25 * (np.mean([r["rating"] for r in use]) - avg), 0.6, 1.4))
     return out
@@ -6418,7 +6474,7 @@ def pick_transition_db(prev_p, cur_p, ctx, last_tr, rng, allow_long):
         return "fallback", None, []
     probs = dict(ctx["_mix"])
     nn = []
-    fw = feedback_weights()
+    fw = ctx.get("_feedback_weights") or {}
     probs = {k: v * fw.get(k, 1.0) for k, v in probs.items()}
     allowed = {"hard", "flash"} | ({"zoom", "whip", "blur", "dip"} if allow_long else set())
     # Learned vocabulary is a creative prior, not a measured musical hit.
@@ -6975,6 +7031,7 @@ def plan_montage(ans, st, L, music, rng, dialogue=None):
                "_explicit_flicker": bool(st.get("flicker")),
                "loud": float(acc_en_[min(len(acc_en_) - 1, int((st0_m + tt) * 100))]) if acc_en_ is not None and len(acc_en_) else 0.5,
                "post_drop": 1.0 if (drop_t and tt >= drop_t - 0.05) else 0.0, "_mix": tr_mix_, "_repeat": tr_rep_,
+               "_feedback_weights":st.get("_feedback_weights"),
                "_run": _run_holder[0]}
         lab, probs, nn = pick_transition_db(plan[-1], p, ctx, last_tr, np.random.default_rng(int(rng.random() * 1e9)),
                                             durs[i - 1] >= 0.34 and d >= 0.34)
@@ -8337,9 +8394,6 @@ def lyric_events(words, land, mode="tracked"):
     return ev
 
 
-LYR_DIR = CACHE / "lyrics"
-
-
 def _lyr_norm(w):
     return re.sub(r"[^a-z0-9]", "", (w or "").lower().replace("’", "'"))
 
@@ -8355,55 +8409,8 @@ def parse_lrc(text):
     return sorted(out)
 
 
-def fetch_lrc(query, dur):
-    """Time-synced lyrics from LRCLIB (lrclib.net: an open, free lyrics database with a public API, no key).
-    The version whose length matches the audio we play is taken (radio edit / explicit / sped-up differ)."""
-    q = re.sub(r"\s+", " ", _SONG_NOISE.sub(" ", query or "")).strip(" -")
-    if len(q) < 3:
-        return None
-    LYR_DIR.mkdir(parents=True, exist_ok=True)
-    import hashlib
-    cf = LYR_DIR / (hashlib.sha1(f"{q.lower()}|{round(dur)}".encode()).hexdigest()[:16] + ".json")
-    if cf.exists():
-        try:
-            return json.loads(cf.read_text(encoding="utf-8")) or None
-        except Exception:
-            pass
-    res = None
-    try:
-        import requests
-        hdr = {"User-Agent": f"AIShortEditBot/{VERSION} (personal non-commercial edit tool)"}
-        r = requests.get("https://lrclib.net/api/search", params={"q": q}, headers=hdr, timeout=20)
-        qt = set(_lyr_norm(x) for x in q.split()) - {""}
-        best, best_v = None, -1e9
-        for e in (r.json() if r.ok else [])[:25]:
-            if not e.get("syncedLyrics"):
-                continue
-            d_ = float(e.get("duration") or 0)
-            names = set(_lyr_norm(x) for x in f"{e.get('artistName', '')} {e.get('trackName', '')}".split()) - {""}
-            overlap = len(qt & names) / max(1, len(qt))
-            v = 3.0 * overlap - min(6.0, abs(d_ - dur) / 2.0)
-            if v > best_v:
-                best, best_v = e, v
-        if best is not None and abs(float(best.get("duration") or 0) - dur) <= 8 and best_v > 0:
-            res = {"artist": best.get("artistName"), "track": best.get("trackName"),
-                   "dur": float(best.get("duration") or 0), "lines": parse_lrc(best["syncedLyrics"])}
-            log(f"lyrics: LRCLIB “{res['artist']} - {res['track']}” ({len(res['lines'])} synced lines, "
-                f"{res['dur']:.0f}s vs audio {dur:.0f}s)")
-        else:
-            log(f"lyrics: no synced lyrics on LRCLIB for “{q}” matching a {dur:.0f}s audio")
-    except Exception as e:
-        log("lyrics lookup failed:", e)
-        return None
-    try:
-        cf.write_text(json.dumps(res), encoding="utf-8")
-    except Exception:
-        pass
-    return res
-
-
 def align_lyrics(lines, asr, w0, w1):
-    """The real lyrics, timed word by word: LRCLIB gives each LINE's start; Whisper (prompted with those lyrics)
+    """The real lyrics, timed word by word: An owner-supplied LRC gives each line's start; Whisper (prompted with those lyrics)
     gives word times. Words are matched in order (difflib); a matched word takes Whisper's time, the others are
     spread over their line between matched neighbours, weighted by length. A constant offset between the
     lyrics file and this audio (another master, an intro) is measured from the matches and removed.
@@ -8522,8 +8529,8 @@ def align_lyrics(lines, asr, w0, w1):
 
 
 def song_lyrics(music, total, wd, progress, song_name=None):
-    """Lyrics for the typography: the REAL lyrics (LRCLIB, synced) aligned to the audio word by word. Without
-    published lyrics: speech recognition, keeping only words it is sure of (a missing word is better than a
+    """Lyrics for the typography: owner-supplied lines aligned to the audio word by word. Without
+    supplied lines: speech recognition, keeping only words it is sure of (a missing word is better than a
     wrong one). -> [(start, end, WORD)] in edit time."""
     try:
         a = music["audio"]
@@ -8540,7 +8547,8 @@ def song_lyrics(music, total, wd, progress, song_name=None):
             wf.setframerate(SR)
             wf.writeframes(pcm.tobytes())
         progress("📝 Reading the lyrics for the typography…")
-        lrc = fetch_lrc(song_name, float(music.get("dur") or len(a) / SR)) if song_name else None
+        local_lines = music_research.owner_lyrics(music.get("path"), float(music.get("dur") or len(a) / SR), parse_lrc)
+        lrc = {"lines": local_lines} if local_lines else None
         prompt = None
         if lrc:
             prompt = " ".join(t for t0, t in lrc["lines"] if st0 - 5 <= t0 <= st0 + total + 2 and t)
@@ -11633,6 +11641,9 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                                 if scene_paths[key]:
                                     centers = timing.tracked_centers(scene_paths[key], tau + (p["s"]-window[0]),**geometry)
                             if centers is None:
+                                # An attempted cross-shot track is only a hypothesis. A rejected
+                                # window must use the exact same smoothing as an isolated shot.
+                                window = None
                                 path = subject_path(srcs[p["src"]], p["s"], p["span"],
                                                     p["cx"], raw_ratio, prior_w=0.6 if p.get("face") else 0.0,
                                                     probes=probes if pending else None)
@@ -11988,7 +11999,7 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                 fade = 1.0
                 if gt < fade_in:
                     fade = gt / fade_in
-                if gt > total - 0.45 and not style.get("loop"):
+                if gt > total - 0.45 and not style.get("loop") and not lockup:
                     fade = min(fade, max(0.0, (total - gt) / 0.45))
                 if any(a <= gt < b for a, b in breaks):
                     fade = min(fade, 0.06)
@@ -11996,6 +12007,7 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                     out = (out.astype(np.float32) * fade).astype(np.uint8)
                 if lockup:
                     out=lockup.apply(out,gt)
+                    if lockup.position:style["_lockup_position"]=lockup.position
                 if not ass_name and i==n//2 and 0<pi<len(plan)-1 and not (p.get("dialogue") or p.get("ramp")):
                     try:
                         # Compare the actual intended picture, including any
@@ -12455,6 +12467,79 @@ def limit_directed_inserts(plan, ans, budget):
     log(f"directed inserts: {result['before']} planned, {result['remaining']} remain "
         f"(allowance {budget}, {len(result['replaced'])} clean subject replacements)")
     return result
+
+
+def assign_campaign_shots(plan, ans, srcs, pack, variant, brief, fps):
+    """Match distinct approved angles to measured slots without moving a single cut or music sample."""
+    if (len(plan)<3 or len(plan)>len(srcs) or len(srcs)>80 or len(ans)!=len(srcs)
+            or director.explicit_chronology(brief) or any(p.get(k) for p in plan
+            for k in ("story_target","dialogue","card","tmpl","ramp","hold","broll","insert","directed_effect"))):
+        return None
+    import scipy.optimize
+    roles=[campaign.classify(s,pack) for s in srcs]
+    if len(set(roles)-{""})<3 or not {"hero","reveal"}.intersection(roles):
+        return None
+    # Distinct sources are required for this treatment. A short or invalid take may
+    # be removed from the candidate table without shifting the remaining edit.
+    slots=len(plan)
+    costs=np.full((slots,len(srcs)),np.inf)
+    options={}
+    used={}
+    for i,slot in enumerate(plan):
+        duration=float(slot["dur"])
+        for j,source in enumerate(ans):
+            if source.get("broll") or not roles[j]:
+                continue
+            limit=min(source["dur"],source.get("dead_from",source["dur"]))-max(.035,1/fps)
+            if limit < duration:continue
+            live=limit-duration
+            starts=[live*f for f in (.04,.28,.5,.72,.96)]
+            if slot["src"]==j:
+                starts.append(min(live,max(0.,slot["s"])))
+            for t in starts:
+                t=math.floor(t*fps)/fps
+                end=t+duration
+                key=(j,round(t*fps),round(duration*fps))
+                if key not in used:
+                    item=None
+                    if (shot_is_them(source,t,end)[0] and shot_is_clean(source,t,end)
+                            and window_penalty(source,t,end,False)<1.5):
+                        cx,cy,face=crop_center(source,t,end)
+                        candidate=dict(src=j,s=t,span=duration,speed=1.,cx=cx,cy=cy,face=face,hit_sync=None)
+                        quality=shot_quality(source,candidate)
+                        if math.isfinite(quality):
+                            item=(candidate,quality)
+                    used[key]=item
+                if used[key] is None:continue
+                candidate,quality=used[key]
+                position=t/live if live>.02 else .5
+                goal=.84 if i==slots-1 else .20 if not i else .5
+                # Prefer graded, full-speed action with enough material either side of the edit.
+                cost=-campaign.shot_priority(i,slots,roles[j],variant)-.83*quality+.32*abs(position-goal)
+                if i==slots-1 and roles[j] not in ("hero","reveal","wide"):
+                    cost+=2.6
+                if cost<costs[i,j]:
+                    costs[i,j]=cost
+                    options[i,j]=candidate
+    try:
+        rows,cols=scipy.optimize.linear_sum_assignment(costs)
+    except ValueError:
+        return None
+    if len(rows)!=slots or roles[cols[-1]] not in ("hero","reveal","wide"):
+        return None
+    selected=[options[i,j] for i,j in zip(rows,cols)]
+    # Bound reassignments to this simple, clean treatment. Remove source-specific
+    # transforms and event hints left by the former angle. Recheck before mutation.
+    if not all(shot_is_them(ans[c["src"]],c["s"],c["s"]+c["span"])[0] and
+               shot_is_clean(ans[c["src"]],c["s"],c["s"]+c["span"]) for c in selected):
+        return None
+    for p,c in zip(plan,selected):
+        if p["src"]!=c["src"] or p["s"]!=c["s"]:
+            for k in ("reveal_s","_reveal","reveal_review","motion_center","pose","_gr","_expo"):
+                p.pop(k,None)
+        p.update(c)
+        p.update(base=1.,zi=0.,zoom="static",ramp=False)
+    return [roles[p["src"]] for p in plan]
 
 
 def review_edit(plan, ans, srcs, music, progress=None, attacks=()):
@@ -15567,7 +15652,44 @@ def reference_offsets(mus):
     return offsets
 
 
-def section_context(mus, opts, insp, progress):
+def replay_research(opts, sound, duration):
+    """Match public replay *times* to a local recording. No audio or video transfer."""
+    if (not opts.get("inspire") or not opts.get("song") or YT_BLOCK["bot"] or
+            os.getenv("EDITOR_SONG_RESEARCH","auto").strip().lower() not in ("auto","online") or
+            duration < 15 or duration > 900 or not sound or sound.get("source") != "authorized local library"):
+        return [], "local"
+    identity = music_research.recording_identity(opts["song"], sound)
+    if not identity:
+        return [], "local"
+    deadline = time.monotonic() + 14
+    try:
+        _remote_cancel_check()
+        rows = _search(" - ".join(identity) + " official audio", 6, deadline=deadline)
+        vid = music_research.candidate_id(rows, identity, duration)
+        if not vid:
+            return [], "unmatched"
+        cmd = _ytdlp() + ["--simulate","--skip-download","--no-playlist",
+            "--no-cache-dir","--ignore-no-formats-error","--socket-timeout","4",
+            "--retries","0","--extractor-retries","0",
+            "--print","%(.{id,track,artist,title,channel,uploader,duration,heatmap})j",
+            "https://www.youtube.com/watch?v="+vid]
+        _remote_cancel_check()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return [], "timeout"
+        result = sh(cmd, timeout=left)
+        if result.returncode or len(result.stdout) > 256*1024:
+            return [], "unavailable"
+        meta = json.loads(result.stdout)
+        hits = music_research.replay_cues(meta, identity, duration, vid)
+        return hits, "matched" if hits else "no reliable peaks"
+    except Cancelled:
+        raise
+    except (OSError,ValueError,TypeError,subprocess.SubprocessError,RecursionError):
+        return [], "unavailable"
+
+
+def section_context(mus, opts, insp, progress, sound=None):
     refs = (insp or {}).get("song_offsets", []) if opts.get("song") else []
     offsets = []
     if opts.get("inspire"):
@@ -15577,13 +15699,11 @@ def section_context(mus, opts, insp, progress):
             raise
         except (OSError,ValueError,subprocess.SubprocessError):
             log("Local timing references unavailable")
-    lines = []
-    source = "no timed lyrics"
-    if opts.get("song") and opts.get("inspire"):
-        lrc = fetch_lrc(opts["song"], mus["dur"])
-        if lrc and abs(lrc["dur"]-mus["dur"]) <= 2:
-            lines = lrc["lines"]
-            source = "synced lyrics"
+    lines = music_research.owner_lyrics(mus.get("path"), mus["dur"], parse_lrc)
+    source = "local timed lyrics" if lines else "no timed lyrics"
+    repeated = music_research.recurring_sections(mus, AM_HZ)
+    markers = music_research.owner_hints(mus.get("path"), mus["dur"])
+    replay, status = replay_research(opts, sound, mus["dur"])
     if not lines and AI_MODE != "off" and opts.get("ai",True) and np.any(mus["acc"]["vocal"] > .5):
         try:
             words, _, _ = transcribe(mus["path"], mus["dur"], progress, vad=False)
@@ -15598,7 +15718,13 @@ def section_context(mus, opts, insp, progress):
     ask = ai_json if opts.get("ai",True) and AI.get("ok") else None
     data = sections.evidence(lines, refs, mus["dur"], brief, ask)
     data["local_offsets"] = offsets
-    progress(f"Song analysis · {len(offsets)} local timing hints · {source} · {len(refs)} aligned references · {len(data['hooks'])} lyric cues")
+    data["hints"] = dict(owner=markers, repeat=repeated, replay=replay)
+    if sound is not None:
+        sound["research"] = dict(repeats=len(repeated), markers=len(markers), replay_peaks=len(replay),
+                                 public_timing=status, references=len(offsets)+len(refs),
+                                 lyrics=source, lyric_cues=len(data['hooks']))
+    progress(f"Song analysis · {len(repeated)} repeated sections · {len(offsets)+len(refs)} timing references · "
+             f"{len(replay)} replay peaks · {source} · {len(data['hooks'])} lyric cues")
     return data
 
 
@@ -15616,6 +15742,8 @@ def user_song_window(mus, L, o, sound=None):
             for key in ("section_evidence","metered","fit_confidence","bpm","why","section_reason","section"):
                 sound.pop(key,None)
         mus["section_why"] = reason
+        if sound is not None:
+            sound.update(section=start,section_reason=reason)
         set_music_window(mus,L,0,start=start)
 
     if how == "time":
@@ -15699,6 +15827,8 @@ def song_sections(mus, L, prefer_start=0.0):
 
     context = mus.get("context")
     candidates = list(ph) + list(db)
+    hints = (context or {}).get("hints", {})
+    candidates.extend(music_research.section_starts(hints, L, db))
     if context:
         candidates += context["refs"] + context["lines"] + context.get("local_offsets",[])
     for t in candidates:
@@ -15733,7 +15863,9 @@ def song_sections(mus, L, prefer_start=0.0):
         e_in = seg(en, s, s + 2.0)
         score = 1.2 * float(np.mean(e_all)) + 0.6 * float(np.percentile(e_all, 90) - np.percentile(e_all, 10))
         extra, why = sections.bonus(context, s, L)
-        score += extra
+        research, evidence = music_research.bonus(hints, s, L)
+        why.extend(evidence)
+        score += extra + research
         if any(abs(s-x)<.12 for x in (context or {}).get("local_offsets",[])):
             score += .35
             why.append("local reference timing")
@@ -16058,7 +16190,8 @@ def automatic_music(o,topic,style,ans,insp,L,wd,seed,progress):
         return track_fit(mus,L,footage_energy,dict(style or {},creative=o.get("_creative")))
     mus,sound=picker.resolve_automatic_soundtrack(CACHE,wd,brief,energy,(insp or {}).get("bpm"),trends,L,
         o.get("avoid_sounds") or [],o["inspire"],lambda path,seconds:prepare_music(path,seconds,max_seconds=240),fit_track,
-        {"rate":1/max(.1,style["shot"]),"require_metered":bool(o.get("style_profile"))},progress,seed,
+        {"rate":1/max(.1,style["shot"]),"require_metered":bool(o.get("style_profile")),
+         "music_preferences":o.get("_music_preferences") or {}},progress,seed,
         exclude_ids=o.get("_exclude_sound_ids",()),
         named_song=o.get("song"),nomusic=bool(o.get("original")),category=category,
         style_hint=o.get("preset") or style.get("name"))
@@ -16594,6 +16727,10 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
     ref = reference_style(o.get("ref_style"), insp)
     style = make_style(mode, o["pace"], insp, ref, rng)
     style["_category"] = category
+    viewer_rows = feedback_rows(o["_viewer"])[-500:] if o.get("_viewer") else []
+    if viewer_rows:
+        style["_feedback_weights"] = feedback_weights(rows=viewer_rows)
+        o["_music_preferences"] = picker.music_preferences(viewer_rows,category)
     if mode == "montage" and not o.get("template") and not o.get("style_profile"):
         o["_creative"] = creative_profile(o,category,ans)
         o["_taste"] = {}
@@ -16601,11 +16738,11 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
         if subject_key and o.get("_viewer"):
             o["_taste_subject"] = hashlib.sha256((o["_viewer"]+"|"+subject_key).encode()).hexdigest()
         if o.get("_viewer"):
-            for row in feedback_rows()[-500:]:
+            for row in viewer_rows:
                 v = row.get("rating")
                 if row.get("viewer") == o["_viewer"] and row.get("category") == category and type(v) in (float,int) and 1 <= v <= 5:
                     same = o.get("_taste_subject") and row.get("taste_subject") == o["_taste_subject"]
-                    for key in {row.get("style"),row.get("treatment")}:
+                    for key in {s for s in (row.get("style"),row.get("treatment")) if isinstance(s,str)}:
                         if isinstance(key,str):
                             o["_taste"].setdefault(key,[]).extend([v]*(3 if same else 1))
     style["breaks_on"] = bool(o.get("breaks_on"))
@@ -16659,7 +16796,7 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
     if music is not None:
         if o.get("_locked_start") is None and (named or music_path):
             if o.get("song_from","best") == "best" and music.get("acc") is not None and music["dur"]>L+.5:
-                music["context"] = section_context(music, o, insp, progress)
+                music["context"] = section_context(music, o, insp, progress, sound)
             user_song_window(music, L, o, sound)
             progress(f"Selected recording from {music['start']:.2f}s · {music.get('section_why') or 'audible excerpt'}")
         if o.get("_locked_start") is not None:
@@ -16780,7 +16917,9 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                 "avg_motion": round(avg_mot, 2),
                 "speech_ratio": round(float(speech_ratio), 2),
             }
-            explicit_bp = o.get("style_archetype") or (o.get("preset") if o.get("preset") else None)
+            explicit_bp = o.get("style_archetype") or o.get("preset") or momentum.requested_preset(o)
+            if explicit_bp in (o.get("excluded_presets") or ()):
+                explicit_bp = None
             master_plan = ai_director.direct_master_plan(
                 subject=o.get("name") or topic or "",
                 category=style.get("_category") or category,
@@ -16909,6 +17048,11 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
         style["anticipate"] = bool(o.get("_anticipate") and not dialogue and not style.get("_tmpl"))
         plan, breaks = plan_montage(ans, style, L, music, rng, dialogue)
         enforce_identity(plan, ans, progress, allow_merge=not o.get("template"))       # every shot: the right person and no source cut inside
+        shot_roles=None
+        if (style.get("_campaign") and not o.get("template") and not dialogue
+                and (style.get("_blueprint") or {}).get("clean_cut_ratio",0.)>=.89):
+            shot_roles=assign_campaign_shots(plan,ans,srcs,style["_campaign"],style.get("_variant",0),
+                                             o.get("_music_brief"),FPS)
         if ai_director is not None and master_plan is not None and style.get("_choreography") and not o.get("template") and style.get("looks", True):
             try:
                 fx_res = ai_director.direct_fx_motivation(plan, style["_choreography"], master_plan)
@@ -16951,7 +17095,13 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                 raise
             except Exception as ex_fx:
                 log("Director FX motivation fallback:", ex_fx)
-        if not o.get("template"):
+        if shot_roles:
+            # These slots already passed source coverage, role, identity and cut checks.
+            # Generic opener/ending search can reuse the reveal or bury a proof shot.
+            note="Campaign sequence · "+" → ".join(shot_roles)
+            o["_review"]=[note]
+            progress(note)
+        elif not o.get("template"):
             try:
                 o["_review"] = review_edit(plan, ans, srcs, music, progress, style.get("_attacks", ()))
             except Exception as e_r:
@@ -17606,6 +17756,9 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                 campaign=bool(style.get("_campaign")), roles=[s["role"] for s in style.get("_choreography",[])],
                 cuts=[round(float(p.get("t0",0.)),4) for p in plan],
                 source_ids=[p["src"] for p in plan],
+                shot_roles=([campaign.classify(srcs[p["src"]],style["_campaign"]) if not p.get("card") else "card"
+                             for p in plan] if style.get("_campaign") else []),
+                copy_position=style.get("_lockup_position"),
                 brand_hold_s=round(min(2.38,total*.32),3) if style.get("_campaign") and not o.get("no_text") else None),
             "blueprint": style.get("blueprint_name"), "style_decision": style.get("_style_reason"),
             "director_critique": director_critique, "restraint_report": style.get("_fx_report"),
@@ -17663,54 +17816,110 @@ def fetch_song(song, progress=None, allow_variant=None):
 
 
 # ----------------------------------------------------------------------------- options text parsing
-TIME_PREFIX = r"\b(?:from|start(?:ing)?\s+(?:at|from)|vanaf|begin\s+(?:bij|op))\s+"
+TIME_PREFIX = r"(?:\b(?:from|start(?:ing)?\s+(?:at|from)|vanaf|begin\s+(?:bij|op))\s+|(?<!\w)@\s*|\bat\s+(?=\d{1,4}:))"
 SONG_AT_RE = re.compile(TIME_PREFIX +
     r"(?:(\d{1,4}):([0-5]\d(?:[.,]\d{1,3})?)(?:s)?|(\d{1,6}(?:[.,]\d{1,3})?)\s*(?:s|sec|secs|seconds?))"
     r"\b(?![.,:]\d)", re.I)
 SECTION_WORDS = r"(?i)\b(on the drop|the drop|best part|beste stuk|from (?:the )?(?:start|beginning)|van (?:het )?begin)\b"
 
 
+def _unquoted(text):
+    """Mask quoted names without moving any word or timestamp positions."""
+    return re.sub(r'''"[^"\n]*"|“[^”\n]*”|(?<!\w)'[^'\n]+'(?!\w)''', lambda m:" "*len(m[0]), text)
+
+
+_SONG_MARK = re.compile(r"(?i)\b(?:song|music|sound|track|audio|nummer|liedje|muziek)\s*[:=]")
+_RANGE_STAMP = r"\d{1,4}:\d{2}(?:[.,]\d{1,3})?"
+_SONG_RANGE = re.compile(r"(?i)(?:(?:"+TIME_PREFIX+r")|(?<!\w)@\s*)?(?<![\w:])("+_RANGE_STAMP+
+                         r")\s*(?:-|–|—|to)\s*("+_RANGE_STAMP+r")(?![\w:]|[.,]\d)")
+
+
+def _clock_ms(value):
+    mins,seconds=value.replace(",",".").split(":")
+    if float(seconds)>=60:
+        raise UserError("Seconds in a song time must be below 60.")
+    return int(mins)*60000+round(1000*float(seconds))
+
+
 def song_at(text):
-    hits = list(SONG_AT_RE.finditer(text or ""))
-    rest = SONG_AT_RE.sub(" ", text or "")
-    if len(hits)>1 or re.search(TIME_PREFIX+r"[-+]?\d+(?::|(?:[.,]\d+)?\s*(?:s\b|sec\w*\b|$))",rest,re.I):
+    raw=text or ""
+    masked=_unquoted(raw)
+    segment=_SONG_RANGE.search(masked)
+    if segment:
+        start,end=map(_clock_ms,segment.groups())
+        length,frac=divmod(end-start,1000)
+        if frac or not 5<=length<=180:
+            raise UserError("Use a song range lasting 5–180 whole seconds, like 0:30–0:45.")
+        remaining=masked[:segment.start()]+" "+masked[segment.end():]
+        other=re.findall(r"(?i)\b(\d{1,3})\s*(?:s|secs?|seconds?)\b",remaining)
+        if SONG_AT_RE.search(remaining) or _SONG_RANGE.search(remaining) or any(int(v)!=length for v in other):
+            raise UserError("Use one song range and a matching duration, like 15s song: Current 0:10–0:25.")
+        rest=raw[:segment.start()]+" "+raw[segment.end():]
+        return start/1000, (rest+" "+str(length)+"s").strip()
+    hits = list(SONG_AT_RE.finditer(masked))
+    check = SONG_AT_RE.sub(" ", masked)
+    if len(hits)>1 or re.search(TIME_PREFIX+r"[-+]?\d+(?::|(?:[.,]\d+)?\s*(?:s\b|sec\w*\b|$))",check,re.I):
         raise UserError("Use one song time, for example from 1:05.125 or from 65.125s.")
     if not hits:
         return None,text
     m = hits[0]
     sec = int(m[1] or 0)*60 + float((m[2] or m[3]).replace(",","."))
-    return round(sec,3),rest.strip()
+    return round(sec,3),(raw[:m.start()]+" "+raw[m.end():]).strip()
+
+
+def _split_song(text):
+    """Extract a literal named recording and return the remaining edit instructions."""
+    matcher=_SONG_MARK.search(_unquoted(text))
+    if matcher:
+        head,tail=text[:matcher.start()].strip(),text[matcher.end():].strip()
+    else:
+        plain=re.search(r"(?i)\b(?:song|nummer|liedje)\s+(?!edit\b|edits\b)(\S+(?:\s+\S+)+)$",text)
+        if not plain:
+            return None,text
+        head,tail=text[:plain.start()].strip(),plain[1]
+    literal=re.match(r'''(?:"([^"]+)"|“([^”]+)”|'(.+?)'(?=\s|$|,))''',tail)
+    if literal:
+        title=next(x for x in literal.groups() if x)
+        extra=tail[literal.end():].strip(" ,|•")
+    else:
+        # Keep bare numbers, versions and words like "no music" in a track name.
+        # Only peel unambiguous trailing controls, never the entire title.
+        suffix=re.compile(r"(?i)(?:\s+|[,|•]\s*)((?:on\s+)?the drop|best part|beste stuk|from (?:the )?(?:start|beginning)|"
+                          r"van (?:het )?begin|(?:no |full |all )?lyrics?|flicker|3d|eyes|"
+                          r"\d{1,3}\s*(?:s|secs?|seconds?)|vertical|portrait|landscape|horizontal|9:16|16:9|"
+                          r"quality:(?:quick|director|masterpiece))\s*$")
+        title=tail.strip(" ,|•")
+        extras=[]
+        while (part:=suffix.search(title)):
+            prefix=title[:part.start()].strip(" ,|•")
+            # In "Artist - Vertical", Vertical is the complete track title.
+            if not prefix or prefix.endswith(("-", "–", "—")):
+                break
+            extras.insert(0,part[1])
+            title=prefix
+        extra=" ".join(extras)
+    name=" ".join(title.strip(" .,\"'“”").split())[:100]
+    return name,(head.strip(" ,|•")+" "+extra).strip()
 
 
 def parse_opts(text):
     o = {}
     t = (text or "").strip()
+    at_, t = song_at(t)
+    title, t = _split_song(t)
+    if title:
+        o["song"]=title
+    t = re.sub(r"(?i)\b(\d{1,3})\s+(?:seconds?|secs?)\b",r"\1s",t)
     if re.search(r"(?i)\b(no|without|zonder)\s+lyrics?\b|\bnolyrics\b", t):
         o["lyrics"] = False
     elif re.search(r"(?i)\b(full|all|whole|alle)\s+(the\s+)?lyrics?\b|\blyrics\s+(all|everywhere)\b", t):
         o["lyrics"] = "full"
-    at_, t = song_at(t)                                     # before anything else: "from 45s" is not a length
     if at_ is not None:
         o["song_from"], o["song_at"] = "time", at_
     section = re.search(SECTION_WORDS,t)
     if section and at_ is None:
         o["song_from"] = "start" if section[0].lower().startswith(("from","van")) else "best"
     t = re.sub(SECTION_WORDS," ",t).strip()
-    ms = re.search(r"(?i)\b(?:song|music|sound|audio|nummer|liedje|muziek)\s*[:=]\s*(.+)$", t) or \
-        re.search(r"(?i)\b(?:song|nummer|liedje)\s+(?!edit\b|edits\b)(\S+(?:\s+\S+)+)$", t)   # "song X Y" (no colon)
-    if ms:
-        # "song: X the drop" -> the song is X; the section words stay instructions, not part of the name
-        o["song"] = re.sub(r"(?i)\b(the drop|on the drop|best part|beste stuk|from (the )?(start|beginning)|van (het )?begin)\b",
-                           " ", ms.group(1)).strip(" .,\"'“”")[:100]
-        o["song"] = re.sub(r"\s+", " ", o["song"])
-        # option words written after the song name are options, not part of the title
-        for w_, k_ in (("lyrics", "lyrics"), ("lyric", "lyrics"), ("flicker", "flicker"), ("3d", "fx3d_on"),
-                       ("eyes", "eyes_on")):
-            if re.search(rf"(?i)(?:^|[\s,]){w_}$", o["song"]):
-                o["song"] = re.sub(rf"(?i)[\s,]*(?:(?:no|full|all)\s+)?{w_}$", "", o["song"]).strip(" ,")
-                if k_ != "lyrics" or o.get("lyrics") not in (False, "full"):
-                    o[k_] = True
-        t = t[:ms.start()].strip()
     m = re.search(r"[\"“”'‘’]([^\"“”]{2,80})[\"“”'‘’]", t)
     if m:
         o["hook"] = m.group(1).strip()
@@ -18612,7 +18821,7 @@ class Bot:
 
     def build_job(self,chat,items,text,paths=None,seed=None,use_pending=True,remake=None):
         # Album promotion consumes one-off settings only after its transaction.
-        pend=self.pending_opts.get(chat) if use_pending else None
+        pend=self.pending_opts.get(chat) if use_pending and paths is None else None
         current=parse_opts(text)
         # A source-only edit must neither inherit nor consume a previously
         # queued song/timestamp intended for a later music-backed edit.
@@ -18633,6 +18842,13 @@ class Bot:
                 "name":context.get("name") if isinstance(context.get("name"),str) else None}
             if context.get("campaign"):
                 job["remake_context"]["campaign"]=campaign.validate(context["campaign"])
+            changes=telegram_ux.remix_settings(context.get("overrides"),{},None)
+            if changes:
+                job["remake_context"]["overrides"]=changes
+                # A button operates on the delivered brief, including its uploaded song snapshot.
+                prior=context.get("settings_snapshot")
+                if isinstance(prior,dict) and prior.get("v")==1 and set(DEFAULTS).issubset(prior):
+                    job["settings_snapshot"]={k:prior.get(k) for k in job["settings_snapshot"] if k in prior}
         return job
 
     def enqueue(self, chat, items, text, paths=None, seed=None, remake=None):
@@ -18640,7 +18856,7 @@ class Bot:
         pos=self.jobs.qsize()+(1 if self.current else 0)
         if self.submit_job(job) is None:
             return
-        if not parse_opts(text).get("original"):
+        if paths is None and not parse_opts(text).get("original"):
             self.pending_opts.pop(chat,None)
         if pos:
             self.send(chat,f"📥 Added to the queue (position {pos+1}).")
@@ -18764,7 +18980,7 @@ class Bot:
             if not target:
                 self.send(chat,"Reply directly to a delivered, unrated video to rate it.")
                 return
-            saved = feedback_record({"kind": "rating", "edit": target, "rating": int(mr_.group(1)),
+            saved = feedback_record({"kind": "rating", "edit": target, "viewer":viewer_key(chat), "rating": int(mr_.group(1)),
                              "notes": notes[:250], "t": time.time()})
             if saved is False:
                 self.send(chat,"Could not save your rating. Check disk space and try again.")
@@ -18774,7 +18990,7 @@ class Bot:
                 targets.pop(trial,None)
             c.pop("rate_edit", None)
             save_cfg(self.cfg)
-            n_ = len([r for r in feedback_rows() if isinstance(r.get("rating"), (int, float))])
+            n_ = len([r for r in feedback_rows(viewer_key(chat)) if isinstance(r.get("rating"), (int, float))])
             self.send(chat, f"✅ Saved ({n_} rated edit{'s' if n_ != 1 else ''}). "
                             + ("From 8 ratings on, transitions you rate high are used more often."
                                if n_ < 8 else "Your ratings now steer the transition choices."))
@@ -18989,20 +19205,22 @@ class Bot:
                               text="Source files are no longer verified for this edit. Use /again or resend sources.")
                     return
                 ov = pl.get("overrides") or {}
-                extra_toks = []
-                if ov.get("pace"):
-                    extra_toks.append(str(ov["pace"]))
-                if ov.get("style") == "smooth":
-                    extra_toks.append("smooth cinematic")
-                if ov.get("flip_format"):
-                    cur_fmt = output_format(dict(c, **parse_opts(last.get("text") or "")))
-                    extra_toks.append("landscape" if cur_fmt == "vertical" else "vertical")
                 prior=last.get("text") or ""
-                song_marker=re.search(r"(?i)\b(?:song|music|sound|audio|nummer|liedje|muziek)\s*[:=]",prior)
-                at=song_marker.start() if song_marker else len(prior)
-                new_text = " ".join(x for x in (prior[:at].strip(), *extra_toks, prior[at:]) if x).strip()
-                self.call("answerCallbackQuery", callback_query_id=q["id"], text=ux_res.get("toast") or "🔁 Remix queued")
-                self.enqueue(chat, [], new_text, paths=last["paths"], seed=random.randint(0, 10**6), remake=last)
+                current=rec.get("format") or output_format(dict(c, **parse_opts(prior)))
+                changes=telegram_ux.remix_settings(last.get("overrides"),ov,current)
+                self.call("answerCallbackQuery", callback_query_id=q["id"], text="🔁 Preparing remix")
+                self.enqueue(chat, [], prior, paths=last["paths"], seed=random.randint(0, 10**6),
+                             remake=dict(last,overrides=changes))
+                return
+            if kind == "why":
+                target=(ux_res.get("payload") or {}).get("oid")
+                rec=self.cfg.get("outputs",{}).get(target) or {}
+                details=rec.get("why") if rec.get("chat")==chat else None
+                if not details:
+                    self.call("answerCallbackQuery",callback_query_id=q["id"],text="Edit notes unavailable.")
+                    return
+                self.call("answerCallbackQuery",callback_query_id=q["id"])
+                self.send(chat,details)
                 return
             if kind == "rate":
                 pl = ux_res.get("payload") or {}
@@ -19019,7 +19237,7 @@ class Bot:
                     trial = receipt["review"]["trial"] if receipt else None
                     edit_id = targets.get(trial) if trial and trial == rec.get("rating_trial") else None
                     if edit_id:
-                        recorded = bool(feedback_record({"kind":"rating","edit":edit_id,"rating":stars,
+                        recorded = bool(feedback_record({"kind":"rating","edit":edit_id,"viewer":viewer_key(chat),"rating":stars,
                                                         "notes":"","t":time.time()}))
                         if recorded:
                             targets.pop(trial,None)
@@ -19603,6 +19821,9 @@ class Bot:
                 save_cfg(self.cfg)
                 self.send(chat, "🎵 Named song cleared. Automatic selection uses available authorized recordings; no track is invented.")
             else:
+                if _SONG_RANGE.search(_unquoted(raw)):
+                    self.send(chat,"Save a single start with /song. Send a range in a one-off edit request.")
+                    return
                 at_, raw = song_at(raw)
                 raw = re.sub(r"\s+", " ", raw).strip(" ,-")
                 if not raw:
@@ -19686,12 +19907,12 @@ class Bot:
         elif cmd == "/cancel":
             self.cancel_job(chat, arg)
         elif cmd == "/feedback":
-            rows_ = feedback_rows()
+            rows_ = feedback_rows(viewer_key(chat))
             rated_ = [r for r in rows_ if isinstance(r.get("rating"), (int, float))]
             db_ = load_ref_db()
             msg_ = (f"📊 {len(rows_)} edits recorded, {len(rated_)} rated"
                     + (f" (average {np.mean([r['rating'] for r in rated_]):.1f}/5)" if rated_ else "") + ".\n")
-            fw_ = feedback_weights()
+            fw_ = feedback_weights(rows=rows_)
             msg_ += ("Your ratings steer: " + ", ".join(f"{k} x{v:.2f}" for k, v in fw_.items()) if fw_
                      else "Not enough ratings yet to steer choices (needs 8+ per transition type).") + "\n"
             learned = momentum.learned_defaults(c.get("corrections", []))
@@ -20247,7 +20468,7 @@ class Bot:
                 if prefs.get("song_at") is not None and "song_from" not in opts:
                     opts.update(song_from="time",song_at=prefs["song_at"])
             opts["ai"] = prefs.get("ai", True) is not False
-            opts["_viewer"] = hashlib.sha256(str(chat).encode()).hexdigest()
+            opts["_viewer"] = viewer_key(chat)
             opts["_music_brief"] = (next((it.get("brief") for it in job["items"] if it.get("brief")),None)
                                     or job["text"])[:500]
             if isinstance(job.get("_edit_dna"), dict):
@@ -20266,6 +20487,8 @@ class Bot:
                 applied = momentum.apply_defaults(opts, prefs)
                 if applied:
                     progress("Using your feedback: " + ", ".join(str(v) if k=="pace" else k.replace("_"," ") for k,v in applied.items()))
+            if job.get("paths"):
+                telegram_ux.apply_remix(opts,remake.get("overrides"))
             if prefs.get("music_mode") == "library":
                 opts["music_mode"] = "library"
                 opts["allow_online_trending"] = False
@@ -20448,6 +20671,8 @@ class Bot:
             outs = self.cfg.setdefault("outputs", {})
             outs[oid] = {"path": res["path"], "chat": chat, "time": time.time(),
                          "sound": (res.get("sound") or {}).get("id"),
+                         "format":"vertical" if res.get("h",0)>res.get("w",0) else "landscape",
+                         "why":telegram_ux.explain_edit(res,SR),
                          "token": self.hq.add(res["path"]) if getattr(self, "hq", None) else None}
             # Bind the button to the actual latest verified source job.
             # Previous source folders may have been pruned; never substitute
@@ -20457,6 +20682,10 @@ class Bot:
                          (job.get("paths") and job["paths"]==last.get("paths"))):
                 last["output_id"]=oid
                 last["text"]=job["text"]
+                if snapshot:
+                    last["settings_snapshot"]=snapshot
+                if job.get("paths"):
+                    last["overrides"]=telegram_ux.remix_settings(remake.get("overrides"),{},None)
             for k in sorted(outs, key=lambda k: outs[k]["time"])[:-200]:
                 outs.pop(k, None)
             if (res.get("research") or {}).get("song") and (res.get("sound") or {}).get("source") == "online":
@@ -20497,11 +20726,12 @@ class Bot:
             try:
                 eid = f"{int(time.time())}_{oid}"
                 registered = feedback_record({"kind": "edit", "trial_job": res["competition"]["job"], "edit": eid, "t": time.time(), "version": VERSION,
-                                 "viewer": hashlib.sha256(str(chat).encode()).hexdigest(), "category":res.get("creative_category"), "taste_subject":res.get("taste_subject"),
+                                 "viewer": viewer_key(chat), "category":res.get("creative_category"), "taste_subject":res.get("taste_subject"),
                                  "treatment": (res.get("creative_plan") or {}).get("treatment"),
                                  "style": res.get("style_name"), "shots": res.get("shots"),
                                  "transitions": res.get("transitions") or {}, "pace": res.get("pace"),
                                  "song": (res.get("sound") or {}).get("title"), "review": res.get("review"),
+                                 "music_tags":picker.taste_tags(res.get("sound") or {}),
                                  "qc": (res.get("qc") or {}).get("notes", [])[:6] if isinstance(res.get("qc"), dict) else None})
                 if registered and evidence is not None:
                     targets = c.setdefault("rating_targets", {})
@@ -21405,6 +21635,8 @@ def gather_footage(name, dest_dir, progress=None, n_videos=8, per_video=3, clip_
         visual_brief=acquisition.AUDIO_TAIL.split(str(brief or ""),maxsplit=1)[0]
         cat2,_=subject_evidence({"name":name,"topic":visual_brief})
         if cat2!="other":cat_,basis=cat2,"brief scene"
+        elif re.search(r"(?i)\b(?:product ad|commercial|advert|ad for|campaign:auto)\b|\bad\s*$",visual_brief.strip()):
+            cat_,basis="product","commercial brief"
     log(f"footage search for {name}: category {cat_} ({basis}) · platforms={','.join(active_platforms)}")
     name_only=acquisition.person_name_only(name,brief)
     plan=acquisition.query_plan(name,cat_,brief,aliases=aliases)
@@ -21540,9 +21772,10 @@ def gather_footage(name, dest_dir, progress=None, n_videos=8, per_video=3, clip_
         except Exception as ex_s:
             log("social discovery skipped:", type(ex_s).__name__)
 
+    search_problem=None
     def search_set(queries,limit=None):
-        nonlocal query_count
-        if "youtube" not in active_platforms:
+        nonlocal query_count,search_problem
+        if search_problem or "youtube" not in active_platforms:
             return 0
         added=0
         for query in queries:
@@ -21551,21 +21784,30 @@ def gather_footage(name, dest_dir, progress=None, n_videos=8, per_video=3, clip_
             if not key[0] or key in searched:continue
             searched.add(key);query_count+=1;added+=1
             notify(f"Discovery query {query_count}/{budget['queries']} · {query['query']}")
-            for e in _search(query["query"],int(query.get("n_res") or 12),"yt",deadline=deadline):
+            found=_search(query["query"],int(query.get("n_res") or 12),"yt",deadline=deadline)
+            if isinstance(found,SearchUnavailable):
+                search_problem=found.reason
+                notify(search_problem)
+                break
+            for e in found:
                 add_candidate(e,query)
         return added
 
     def handle_hints():
         nonlocal query_count
         handle=re.sub(r"[^\w.\-]","",name)
-        if not handle:return
+        if not handle or search_problem:return
         # A guessed handle can be a fan/impersonator. Do not rank as official or
         # seed the identity gallery; treat as one discovery lane.
         for tab in ("videos","shorts"):
             if not alive() or query_count>=budget["queries"]:break
             query_count+=1;notify(f"Checking channel-name hint @{handle} · {tab}…")
             try:
-                p_=sh(_ytdlp()+["--flat-playlist","-J","--playlist-end","12",f"https://www.youtube.com/@{handle}/{tab}"],timeout=35)
+                prefix=_ytdlp()
+                left=min(35,deadline-time.monotonic())
+                if left<=0:break
+                p_=sh(prefix+["--flat-playlist","--simulate","--skip-download","-J","--playlist-end","12",
+                              f"https://www.youtube.com/@{handle}/{tab}"],timeout=left)
                 j_=json.loads(p_.stdout.decode("utf-8","replace") or "{}")
             except Cancelled:raise
             except Exception:continue
@@ -21577,7 +21819,7 @@ def gather_footage(name, dest_dir, progress=None, n_videos=8, per_video=3, clip_
 
     def widen():
         nonlocal loc,widened
-        if widened or not alive():return 0
+        if widened or not alive() or search_problem:return 0
         widened=True;loc=person_locale(name)
         for label in (loc or {}).get("names",[]):
             if isinstance(label,str) and acquisition.normalized(label) not in {acquisition.normalized(a) for a in aliases}:
@@ -21617,6 +21859,10 @@ def gather_footage(name, dest_dir, progress=None, n_videos=8, per_video=3, clip_
     if not pool and not deferred and not social_only:
         widen();search_set(plan,limit=5)
     if not pool and not deferred:
+        if search_problem:
+            raise UserError(f"{search_problem} Send authorized videos or put them in the input folder named “{name}” and try again.")
+        if social_only:
+            raise UserError(f"No authorized catalog matches for {name}. Add an entry in social-catalog.json or choose YouTube in /menu.")
         raise UserError(f"No usable search results for {name}. Check the subject and internet connection. Search sources may be unavailable.")
     try:
         human=wikidata_is_human(name)
@@ -22253,7 +22499,7 @@ def settings_only(text):
     t = text or ""
     at_, t = song_at(t)
     had = at_ is not None
-    ms = re.search(r"(?i)\b(?:song|music|sound|audio|nummer|liedje|muziek)\s*[:=]\s*(.+)$", t)
+    ms = _SONG_MARK.search(_unquoted(t))
     if ms:
         had, t = True, t[:ms.start()]
     t2 = re.sub(r"(?i)\b(the drop|on the drop|best part|beste stuk|from (the )?(start|beginning)|van (het )?begin)\b",
@@ -22269,6 +22515,8 @@ def settings_only(text):
 def natural_directives(text):
     """Expand only trailing style cues. Leading words can be part of a name."""
     head,marker,tail=re.split(r"(?i)(\b(?:music|song|sound|audio|nummer|liedje|muziek)\s*[:=]\s*)",text,maxsplit=1) if re.search(r"(?i)\b(?:music|song|sound|audio|nummer|liedje|muziek)\s*[:=]",text) else (text,"","")
+    head=re.sub(r"(?i)^(?:an?\s+)?(luxury|cinematic|minimal|high energy|sporty)\s+(?:(?:watch|fashion|car|product|perfume|tech|phone|shoe)\s+)?(?:ad|advert|commercial)\s+(?:for|of|about)\s+(.+)$",
+                lambda m:m[2]+" preset:"+{"high energy":"impact","sporty":"sports_hype"}.get(m[1].lower(),m[1].lower())+" campaign:auto",head)
     head=re.sub(r"(?i)\b(?:surprise me|choose for me|you decide|your choice)\b[,.!?]*"," ",head)
     head=re.sub(r"(?i)\bno\s+(?:screen\s+)?text\b","notext",head)
     head=re.sub(r"(?i)\b(?:no|without)\s+(?:transitions?|effects?|fx)\b","cleanonly",head)
@@ -22281,6 +22529,7 @@ def natural_directives(text):
     options=suffix.replace("|ad|","|campaign|ad|")
     def treatment(m):
         return "preset:"+m[1].lower().replace(" ","_")
+    head=re.sub(r"(?i)(?<=\s)(?:aesthetic|editorial)(?:\s+edit)?\b"+options,"preset:runway",head)
     head=re.sub(r"(?i)(?<=\s)(luxury reveal|cinematic emotional|kinetic minimal|night drive|hard phonk|sports hype|street performance|automotive ramp|velocity flow|luxury|minimal|noir|documentary|nostalgic)\b"+options,treatment,head)
     head=re.sub(r"(?i)(?<=\s)(?:emotional\s+)?(?:comeback|tribute|legacy)\b"+options,"emotional edit",head)
     styles=r"(?:dark|hard|smooth|sad|emotional|aura|cinematic|velocity)"
@@ -22300,15 +22549,17 @@ def person_from_text(text):
     if literal and len(literal[1].strip()) >= 2:
         return literal[1].strip(), t[literal.end():].strip()
     t=re.sub(r"(?i)^an?\s+edit\s+(?:of|for|about)\s+","",t)
-    t=re.sub(r"(?i)\s+(?:using|with)\s+(?:the\s+)?(?:song|track|music)\s+[:=]?\s*(?=\S)"," song: ",t)
+    t=re.sub(r"(?i)\s+(?:using|with|to)\s+(?:the\s+)?(?:song|track|music)(?:\s*[:=]\s*|\s+)(?=\S)"," song: ",t,count=1)
+    t=re.sub(r"[|•]+(?=\s*(?:\d+|song\b|style\b|quality\b|vertical|portrait|landscape|luxury|cinematic|dark|fast|slow|night drive|hard phonk|sports hype|minimal|aura))"," ",t,flags=re.I)
     # Only remove filler after a request verb. Names can start with A, Of or Van.
     dutch_request = bool(re.match(r"(?i)^(?:(?:please|pls)\s+)?maak\b", t))
     if re.match(r"(?i)^(make|maak|create|do|edit|please|pls)\b", t):
         t = re.sub(r"(?i)^(?:(?:make|maak|create|do|edit|an?|een|please|pls|me)\b[\s:,]*)+", "", t)
         t = re.sub(r"(?i)^(of|van|about|over|for|on|op)\b[\s:,]*", "", t)
     t=natural_directives(t)
+    t=re.sub(r"\s+", " ", t).strip()
     # Keep common title and model identifiers intact before parsing style tokens.
-    title = re.match(r"(?i)^((?:the\s+)?fast\s+(?:and|&)\s+(?:the\s+)?furious(?:\s+\d+)?|the voice|(?:audi\s+)?(?:rs|sq|q|a|s)\s+\d{1,2}(?:\s+(?:avant|sportback|performance|coupe|sedan|quattro))*|(?:bmw\s+)?m\s+\d{1,2})(?=\s|$)", t)
+    title = re.match(r"(?i)^((?:nike\s+)?(?:air max|air jordan|jordan)\s+\d{1,3}(?:\s+(?:retro|low|mid|high|pro))*|(?:the\s+)?fast\s+(?:and|&)\s+(?:the\s+)?furious(?:\s+\d+)?|the voice|(?:audi\s+)?(?:rs|sq|q|a|s)\s+\d{1,2}(?:\s+(?:avant|sportback|performance|coupe|sedan|quattro))*|(?:bmw\s+)?m\s+\d{1,2})(?=\s|$)", t)
     if title:
         return title[1], t[title.end():].strip()
     o = parse_opts(t)

@@ -1,5 +1,12 @@
 # Changelog
 
+## 10.0.2-dev Director preview
+
+- Respect quoted titles, explicit start samples, time ranges, version labels and embedded tags. Find repeated musical sections, read local lyrics and cue files, and match optional public timing metadata.
+- Show a concise receipt for the winning export in Telegram. Scope feedback and musical taste to the chat. Apply remix buttons as explicit settings.
+- Give product, technology, fashion and dance searches distinct shot lists. Stop on blocked search requests with a safe explanation.
+- Match distinct product angles to beat slots, keep the reveal visible through the title and restore isolated-shot smoothing after an unconfirmed continuous track.
+
 ## 10.0-dev managed candidate identity
 
 - Assign engine 10.0.0-dev and launcher/build 10.0-dev without changing

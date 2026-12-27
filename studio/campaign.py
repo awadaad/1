@@ -128,8 +128,8 @@ def classify(path, pack):
 def timeline(length,music,fps,variant,count,fast=False):
     """Match an authored rhythm to real downbeats, never shifting the soundtrack."""
     end=round(length*fps)
-    hold=min(round(2.35*fps),int(end*.29))
-    count=max(3,min(48,round(length/(.97 if fast else 1.64)),max(4,count+1)))
+    hold=min(round(2.83*fps),int(end*.36))
+    count=max(3,min(48,round(length/(.97 if fast else 1.64)),max(3,count)))
     count=min(count,max(3,int((length-hold/fps)/.49)+1))
     # Micro -> macro, immediate reveal, acceleration and a long afterbeat.
     profiles=((1.,1.24,.82,.65,.6,.81,1.3,1.4),
@@ -169,11 +169,13 @@ def timeline(length,music,fps,variant,count,fast=False):
 def shot_priority(index,total,role,variant):
     """Prefer approved visual roles, leaving identity and chronology hard constraints intact."""
     if not role or total<3:return 0.
-    sequence=(('detail','signature','wide','action','detail','proof','hero','reveal'),
-              ('hero','wide','detail','action','proof','detail','signature','reveal'),
-              ('action','detail','wide','proof','signature','action','reveal','hero'),
-              ('signature','detail','action','wide','proof','detail','hero','reveal'))[variant%4]
-    target=sequence[round(index*7/(total-1))]
+    sequence=(('hero','detail','action','signature','wide','detail','proof','hero','reveal'),
+              ('detail','signature','wide','action','detail','proof','hero','detail','reveal'),
+              ('action','detail','wide','proof','signature','action','detail','reveal','hero'),
+              ('signature','detail','action','wide','proof','detail','hero','action','reveal'))[variant%4]
+    target=sequence[round(index*8/(total-1))]
+    if total==3 and index==1:
+        target='signature' if variant%4!=3 else 'hero'
     if target==role:return 2.45
     if {target,role}<={'hero','reveal','wide'}:return .8
     if index==total-1:return -1.35
@@ -190,20 +192,21 @@ def _font(size,display=False):
     return ImageFont.load_default(size=max(8,int(size)))
 
 
-def _line(w,h,text,size,y,tracking,color,display,portrait):
+def _line(w,h,text,size,y,tracking,color,display,portrait,position="center"):
     """Draw a tracked line once, centered by actual ink bounds, then crop for cheap blending."""
     layer=Image.new('RGBA',(w,h),(0,0,0,0))
     draw=ImageDraw.Draw(layer)
     separated=text.isascii() and tracking>0
     units=list(text) if separated else [text]
+    extent=.285 if position!="center" else (.76 if portrait else .79)
     for _ in range(6):
         font=_font(size,display)
         widths=[font.getlength(c) for c in units]
         gap=size*tracking if separated else 0.
         width=sum(widths)+(len(units)-1)*gap
-        if width<=w*(.76 if portrait else .79):break
-        size*=w*(.72 if portrait else .75)/width
-    x=(w-width)/2
+        if width<=w*extent:break
+        size*=w*extent*.97/width
+    x=w*{"center":.5,"left":.195,"right":.805}[position]-width/2
     box=draw.textbbox((0,0),text,font=font)
     top=y*h-(box[1]+box[3])/2
     for glyph,advance in zip(units,widths):
@@ -219,36 +222,93 @@ def _smooth(x):
     return x*x*(3-2*x)
 
 
+def empty_side(bgr):
+    """Choose a quiet side only if there is detail on the opposite side of the actual output."""
+    h,w=bgr.shape[:2]
+    if w<1.38*h:
+        return 'center'
+    gray=cv2.cvtColor(cv2.resize(bgr,(144,80),interpolation=cv2.INTER_AREA),cv2.COLOR_BGR2GRAY)
+    def score(patch):
+        x=patch.astype(np.float32)
+        edges=(np.abs(np.diff(x,axis=0)).mean()+np.abs(np.diff(x,axis=1)).mean())*.5
+        return float(edges+.10*x.std()), float(np.percentile(x,95))
+    left=score(gray[20:62,7:49])
+    right=score(gray[20:62,95:137])
+    for key,side,other in (('right',right,left),('left',left,right)):
+        if side[0]<4.5 and side[1]<161 and other[0]>7. and side[0]<.36*other[0]:
+            return key
+    return 'center'
+
+
 class Lockup:
-    """A restrained moving end title over the actual product, using only approved copy."""
+    """Place approved type once, without chasing the product while the camera moves."""
     def __init__(self,pack,width,height,duration):
         self.w,self.h=width,height
         self.span=min(2.38,duration*.32)
         self.start=duration-self.span
+        self.pack=pack
+        self.position=None
+        self.lines=[]
+        self.votes=[]
+        self.back=np.zeros((height,width,3),np.uint8)
+        self.back[:]=(18,11,7)
+
+    def layout(self,position):
+        width,height=self.w,self.h
+        pack=self.pack
+        self.position=position
+        beside=position!='center'
         base=min(width,height*1.58)
         portrait=height>width
         accent=tuple(bytes.fromhex(pack['accent'][1:]))
-        self.lines=[]
+        # Keep dark brand colors readable on the navy background.
+        if .2126*accent[0]+.7152*accent[1]+.0722*accent[2]<123:
+            accent=tuple(round(255-.46*(255-x)) for x in accent)
+        keys=[key for key in ('brand','product','tagline','cta') if pack.get(key)]
         positions=[.438,.55,.646,.719] if not portrait else [.424,.509,.585,.65]
-        if not pack.get('product'):positions=[.46,.56,.59,.664]
-        if not (pack.get('product') or pack.get('tagline') or pack.get('cta')):positions[0]=.5
+        if len(keys)==1:
+            positions[0]=.5
+        elif len(keys)==2:
+            positions=[.457,.571,.579,.585] if not portrait else [.46,.538,.542,.545]
+        if beside:
+            positions=[.413,.51,.603,.677] if len(keys)>=3 else [.454,.56,.56,.57]
+            if len(keys)==1:positions[0]=.5
         for idx,(key,scale,track,col) in enumerate((
             ('brand',.064,.19,(250,248,243)),('product',.018,.23,accent),
             ('tagline',.022,.038,(233,235,239)),('cta',.016,.13,accent))):
             if pack.get(key):
                 size=base*scale*(1.38 if portrait else 1.)
-                self.lines.append((idx,*_line(width,height,pack[key],size,positions[idx],track,col,idx==0,portrait)))
-        self.back=np.zeros((height,width,3),np.uint8)
-        self.back[:]=(18,11,7)
+                if beside:
+                    size=width*(.046,.0138,.0164,.0136)[idx]
+                self.lines.append((idx,*_line(width,height,pack[key],size,positions[idx],track,col,idx==0,
+                                              portrait,position)))
+        if beside:
+            # Protect the product. Blend a soft scrim on the text side only.
+            ramp=np.clip((np.linspace(0,1,width,dtype=np.float32)-.57)/.19,0.,1.)
+            if position=='left':ramp=ramp[::-1]
+            self.scrim=(ramp*ramp*(3.-2.*ramp)*.58)[None,:,None]
 
     def apply(self,bgr,t):
         elapsed=t-self.start
         if elapsed<0:return bgr
         q=elapsed/self.span
-        weight=.89*_smooth(q/.37)
-        frame=cv2.addWeighted(bgr,1.-weight,self.back,weight,0)
+        if not self.position:
+            if len(self.votes)<6:self.votes.append(empty_side(bgr))
+            if q<.066:return bgr
+            placement=self.votes[0] if len(set(self.votes))==1 else 'center'
+            if any(len(value)>limit for value,limit in ((self.pack.get('brand',''),11),
+                   (self.pack.get('product',''),26),(self.pack.get('tagline',''),31),(self.pack.get('cta',''),25))):
+                placement='center'
+            self.layout(placement)
+        fade=_smooth((q-.066)/.245)
+        if self.position=='center':
+            weight=.91*fade
+            frame=cv2.addWeighted(bgr,1.-weight,self.back,weight,0)
+        else:
+            alpha=self.scrim*fade
+            frame=(bgr*(1.-alpha)+np.array([18,11,7],np.float32)*alpha+.5).astype(np.uint8)
         for i,(l,y,r,b),mask,col in self.lines:
-            a=_smooth((q-.07-i*.042)/.19)
+            a=_smooth((q-.09-i*.043)/.175)
             if a<=0:continue
             shift=round(.018*self.h*(1.-a))
             sub=frame[y+shift:b+shift,l:r]

@@ -33,6 +33,16 @@ PURPOSES={
         ('visual','cinematic'),('action','night drive'),('detail','interior exterior')),
  'gym':(('practice','training 4k'),('detail','exercise form'),('context','workout routine'),
         ('portrait','interview'),('action','physique posing')),
+ 'product':(('detail','close up product details'),('action','product demonstration in use'),
+            ('visual','turntable product shots'),('detail','macro texture materials'),
+            ('context','lifestyle product footage'),('studio','making of craftsmanship')),
+ 'technology':(('detail','hands on hardware close up'),('action','features demonstration in use'),
+               ('visual','design product footage'),('context','real world use'),
+               ('detail','macro design details'),('studio','assembly process')),
+ 'fashion':(('visual','lookbook footage'),('detail','material close up details'),
+            ('action','on body movement'),('context','street style'),('performance','runway show')),
+ 'dance':(('performance','dance performance full body'),('practice','rehearsal practice'),
+          ('action','footwork choreography'),('studio','dance studio'),('context','backstage')),
  'other':(('portrait','interview'),('archive','documentary'),('context','behind the scenes'),
           ('visual','public appearance'),('action','best moments'),('portrait','portrait footage'))
 }
@@ -41,9 +51,9 @@ SCENE_CUES=(
  ('portrait',r'\b(?:interview|portrait|podcast)\b'),
  ('performance',r'\b(?:concert|live performance|on stage)\b'),
  ('practice',r'\b(?:practice|training|warm[ -]?up|workout)\b'),
- ('action',r'\b(?:goals|skills|dunk|crossovers|rolling shots|drive|game action)\b'),
+ ('action',r'\b(?:goals|skills|dunk|crossovers|rolling shots|drive|game action|footwork|product demo|in use)\b'),
  ('reaction',r'\b(?:celebration|reaction)\b'),
- ('detail',r'\b(?:details?|interior|exterior|walkaround)\b'),
+ ('detail',r'\b(?:details?|interior|exterior|walkaround|macro|close[ -]?up|texture|materials?)\b'),
  ('context',r'\b(?:behind the scenes|tunnel entrance|public appearance)\b'),
  ('archive',r'\b(?:archive|documentary|historical)\b'),
 )
