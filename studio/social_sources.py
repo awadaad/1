@@ -11,6 +11,7 @@ from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
 import http.client
+from pathlib import Path
 import json
 import math
 import os
@@ -24,6 +25,8 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import quote_plus, urlencode, urlsplit
 
 import numpy as np
+
+from .acquisition import AUDIO_TAIL as _AUDIO_TAIL_RE
 
 SUPPORTED_PLATFORMS: tuple[str, ...] = ("tiktok", "instagram", "youtube")
 PLATFORM_ALIASES: dict[str, str] = {
@@ -61,10 +64,6 @@ TIKTOK_ID_RE = re.compile(r"^[0-9]{8,30}$")
 INSTAGRAM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,40}$")
 _HASHTAG_RE = re.compile(r"#([A-Za-z0-9_]{2,48})")
 _HANDLE_RE = re.compile(r"^@?([A-Za-z0-9_.]{2,40})$")
-_AUDIO_TAIL_RE = re.compile(
-    r"\b(?:(?:set to|cut to|soundtrack|background music)\b|song\s*:|music\s*:)",
-    re.I,
-)
 _SONG_RE = re.compile(
     r"(?i)(?:song|music|sound|audio|track|🎵|🎶)\s*[:\-–]\s*([^\n#|]{3,80})"
 )
@@ -1326,9 +1325,9 @@ def prioritize_platforms(
       - Cars, luxury, fashion, fitness, travel -> Instagram, TikTok, YouTube
       - Movies/TV, documentaries, interviews, gaming/tech -> YouTube, TikTok, Instagram
       - Sports (football, basketball, combat) -> TikTok, YouTube, Instagram
-      - Rappers, viral creators, anime, general short-form -> TikTok, Instagram, YouTube
+      - Rappers, viral creators, anime, general short-form -> TikTok, YouTube, Instagram
     """
-    all_default = ("tiktok", "instagram", "youtube")
+    all_default = ("tiktok", "youtube", "instagram")
     if requested_platforms is not None:
         norm_req: list[str] = []
         for p in requested_platforms:
@@ -1344,14 +1343,21 @@ def prioritize_platforms(
             return tuple(norm_req)
 
     cat = str(category or "other").strip().casefold()
+    brief = _AUDIO_TAIL_RE.split(str(brief or ""), maxsplit=1)[0]
+    brief = re.sub(r"\b(?:no|without|avoid|exclude|skip)\s+(?:any\s+)?(?:documentary|documentaries|interviews?|podcasts?)\b",
+                   "", brief, flags=re.I)
     text = f"{subject} {brief} {cat}".casefold()
 
-    if cat in ("car", "automotive", "luxury", "fashion", "model", "beauty", "travel", "gym", "fitness") or re.search(
+    # An explicit interview or documentary direction can require a longer source
+    # even for topics with a strong visual showcase prior. Keep provider overrides.
+    if re.search(r"\b(?:documentary|documentaries|interviews?|podcasts?)\b", brief, re.I):
+        order = ["youtube", "tiktok", "instagram"]
+    elif cat in ("car", "automotive", "luxury", "fashion", "model", "beauty", "travel", "gym", "fitness", "product", "architecture", "food") or re.search(
         r"\b(bmw|mercedes|porsche|ferrari|lamborghini|gt3|gtr|supra|supercar|car|drift|luxury|watch|fashion|model|aesthetic|fitness|gym)\b",
         text,
     ):
         order = ["instagram", "tiktok", "youtube"]
-    elif cat in ("film", "movie", "tv", "documentary", "history", "gaming", "tech", "podcast", "interview") or re.search(
+    elif cat in ("film", "movie", "tv", "documentary", "history", "gaming", "tech", "technology", "podcast", "interview") or re.search(
         r"\b(movie|film|scene|series|show|trailer|documentary|interview|podcast|speech|historical|gameplay|esports)\b",
         text,
     ):
@@ -1362,7 +1368,7 @@ def prioritize_platforms(
     ):
         order = ["tiktok", "youtube", "instagram"]
     else:
-        order = ["tiktok", "instagram", "youtube"]
+        order = ["tiktok", "youtube", "instagram"]
 
     # Explicit platform hint in the brief bumps that platform to #1 while keeping all 3.
     if re.search(r"\b(instagram|ig|reels?)\b", brief.casefold()):
@@ -2377,3 +2383,98 @@ def deconstruct_top_viral_edits(
             "bw_ratio": round(float(np.mean([s["color_profile"]["bw_ratio"] for s in samples])), 4),
         },
     }
+
+
+from . import social_web as web
+from .acquisition import normalized
+def _num(v):
+    try:
+        n=float(v)
+        return max(0.,min(n,1e12)) if math.isfinite(n) else 0.
+    except (TypeError,ValueError,OverflowError):
+        return 0.
+
+def _catalog(platform,subject,purpose,limit,deadline):
+    path=Path(os.environ.get('EDITOR_DATA') or Path.cwd())/'social-catalog.json'
+    try:
+        if path.is_symlink() or path.stat().st_size>4_000_000:
+            return []
+        rows=json.loads(path.read_text(encoding="utf-8-sig"))
+    except (ValueError,OSError):
+        return []
+    if not isinstance(rows,list) or limit<=0:
+        return []
+    term=normalized(subject)
+    matches=[]
+    for row in rows[:5000]:
+        if deadline is not None and time.monotonic()>=deadline:
+            break
+        if not isinstance(row,dict) or row.get('platform')!=platform or row.get('authorized') is not True:
+            continue
+        vid=str(row.get('id',''))
+        pair=web.identity(row.get('url'),platform)
+        if not pair or vid!=pair[0] or row.get('purpose','raw')!=purpose:continue
+        url=pair[1]
+        title=str(row.get('title',''))[:240]
+        topic=normalized(str(row.get('subject',''))+' '+title)
+        if not url or not term or term.replace(' ','') not in topic.replace(' ',''):
+            continue
+        matches.append(dict(id=vid,url=url,title=title,channel=str(row.get('channel',''))[:120],
+                            duration=_num(row.get('duration')),views=_num(row.get('views')),
+                            likes=_num(row.get('likes')),platform=platform,site=platform,
+                            song=str(row.get('song') or '')[:120],purpose=purpose,discovery='catalog'))
+    return matches[:limit]
+
+
+def public_search(platform,query,limit=12,deadline=None,*,live=False,purpose=None,cancel=None,**_):
+    subject,purpose=web.split_query(query,purpose)
+    if deadline is not None and time.monotonic()>=deadline:
+        return web.Results(status='timeout')
+    try:
+        local=_catalog(platform,subject,purpose,limit,deadline)
+    except (OSError,ValueError,TypeError,OverflowError,RecursionError):
+        local=[]
+    mode=os.getenv('EDITOR_SOCIAL_SEARCH','auto').strip().lower()
+    if not live or mode!='auto' or (purpose=='raw' and local):
+        return web.Results(local,status='ok' if local else 'catalog only' if mode!='auto' else 'empty',
+                           source='catalog' if local else '')
+    remote=web.discover(platform,subject,purpose,limit,deadline,cancel)
+    seen=set()
+    rows=[]
+    for row in [*local,*remote]:
+        if row['id'] not in seen:
+            seen.add(row['id'])
+            rows.append(row)
+    src='+'.join(s for s in ('catalog' if local else '',remote.source) if s)
+    return web.Results(rows[:limit],status='ok' if rows else remote.status,
+                       source=src,cached=remote.cached,attempts=remote.attempts)
+
+
+def describe(rows):
+    return dict(count=len(rows),status=getattr(rows,'status','ok' if rows else 'empty'),
+                source=getattr(rows,'source',''),cached=bool(getattr(rows,'cached',False)),
+                attempts=dict(getattr(rows,'attempts',{})))
+
+
+def ordered(rows,limit=None,*,order=web.ORDER):
+    """Allocate early slots in priority order, then rotate for breadth."""
+    groups={p:[] for p in order}
+    for r in rows:
+        key=web.platform(r)
+        if key in groups:
+            groups[key].append(r)
+    from itertools import zip_longest
+    return [r for batch in zip_longest(*groups.values()) for r in batch if r is not None][:limit]
+
+
+def status_line(status):
+    parts=[]
+    for key in (status or {}):
+        if key not in web.NAMES:continue
+        info=status.get(key)
+        if not isinstance(info,dict):continue
+        n=info.get('count',0)
+        note=str(info.get('source') or '') if n else info.get('status','empty')
+        if info.get('cached'):note=(note+' cached').strip()
+        parts.append(f"{web.NAMES[key]} {n}"+(f" ({note})" if note else ''))
+    return ' · '.join(parts)

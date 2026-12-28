@@ -39,6 +39,27 @@ PURPOSES={
         ('action','exhaust acceleration 4k'),('visual','showcase 4k'),('detail','exterior closeup 4k')),
  'gym':(('practice','training 4k'),('detail','exercise form'),('context','workout routine'),
         ('portrait','interview'),('action','physique posing')),
+ 'product':(('detail','close up product details'),('action','product demonstration in use'),
+            ('visual','turntable product shots'),('detail','macro texture materials'),
+            ('context','lifestyle product footage'),('studio','making of craftsmanship')),
+ 'technology':(('detail','hands on hardware close up'),('action','features demonstration in use'),
+               ('visual','design product footage'),('context','real world use'),
+               ('detail','macro design details'),('studio','assembly process')),
+ 'fashion':(('visual','lookbook footage'),('detail','material close up details'),
+            ('action','on body movement'),('context','street style'),('performance','runway show')),
+ 'dance':(('performance','dance performance full body'),('practice','rehearsal practice'),
+          ('action','footwork choreography'),('studio','dance studio'),('context','backstage')),
+ 'combat':(('action','fight highlights'),('practice','training footwork'),('reaction','walkout stare down')),
+ 'gaming':(('action','gameplay highlights'),('detail','gameplay close up'),('context','match reaction')),
+ 'animation':(('visual','original animation showcase'),('studio','making of animation'),('detail','production art')),
+ 'film':(('portrait','behind the scenes'),('action','on set footage'),('context','press conference')),
+ 'travel':(('wide','aerial scenery'),('detail','street details'),('action','walking tour')),
+ 'food':(('detail','food macro texture'),('action','recipe preparation'),('visual','plating close up')),
+ 'beauty':(('detail','texture close up'),('action','application technique'),('visual','finished look')),
+ 'architecture':(('wide','exterior wide shots'),('detail','material details'),('action','interior tour')),
+ 'nature':(('wide','habitat wide shots'),('action','wildlife in motion'),('detail','close up details')),
+ 'sports':(('action','competition highlights'),('practice','training drills'),('reaction','victory celebration')),
+ 'documentary':(('portrait','interview'),('context','documentary archive'),('detail','behind the scenes')),
  'other':(('portrait','interview'),('archive','documentary'),('context','behind the scenes'),
           ('visual','public appearance'),('action','best moments'),('portrait','portrait footage'))
 }
@@ -53,7 +74,9 @@ SCENE_CUES=(
  ('context',r'\b(?:behind the scenes|tunnel entrance|public appearance)\b'),
  ('archive',r'\b(?:archive|documentary|historical)\b'),
 )
-AUDIO_TAIL=re.compile(r'\b(?:(?:set to|cut to|soundtrack|background music)\b|song\s*:|music\s*:)',re.I)
+# A recording label is never evidence about who or what is on screen.
+SONG_MARK=re.compile(r'\b(?:song|music|sound|track|audio|nummer|liedje|muziek)\s*[:=]',re.I)
+AUDIO_TAIL=re.compile(r'\b(?:set to|cut to|soundtrack|background music)\b|'+SONG_MARK.pattern,re.I)
 GENERIC_REQUEST=frozenset('make create generate produce build me a an the of about on with for edit edits editing video montage short shorts clip cinematic cool amazing good best jaw dropping jawdropping high quality better professional viral clean smooth hard soft emotional hype fast slow vertical landscape horizontal style aesthetic badass seconds second sec s length using please want like'.split())
 
 
@@ -238,7 +261,8 @@ def preview_batch(candidates,screened,limit):
     candidate. Absolutely no new identity, source or thumbnail dedup rule."""
     limit=max(0,int(limit));unseen=[e for e in candidates if e.get('id') not in screened]
     if not limit or not unseen:return []
-    def score(e):return (float(e.get('rel') or 0),not bool(e.get('text_rejected')),str(e.get('id','')))
+    from .social_web import priority
+    def score(e):return (not bool(e.get('text_rejected')),float(e.get('rel') or 0)-.12*priority(e),str(e.get('id','')))
     ranked=sorted(unseen,key=score,reverse=True)
     regular=[e for e in ranked if not e.get('text_rejected')]
     uncertain=[e for e in ranked if e.get('text_rejected')]
@@ -304,6 +328,33 @@ def required_coverage(length,clip_len,pace=None):
     distinct=min(6,max(2,math.ceil(length/divisor)))
     per_source=max(clip*2.,length*.5)
     return dict(seconds=total,sources=distinct,per_source_cap=per_source)
+
+
+def candidate_reserve(rows, length, clip_len, pace=None):
+    """Bound futile retries when a verifier is unavailable.
+
+    This measures only transport-checked, decoded silent footage. Never add
+    these numbers to verified subject, quality or scene coverage.
+    """
+    goal=required_coverage(length,clip_len,pace)
+    by_source=defaultdict(float)
+    seen=set()
+    for _,meta in rows:
+        if not isinstance(meta,dict) or meta.get("video_only_verified") is not True:
+            continue
+        receipt=meta.get("acquisition_review") or {}
+        if any(receipt.get(k)=="rejected" for k in ("quality","identity","relevance")):
+            continue
+        vid,digest,d=meta.get("vid"),meta.get("sha256"),meta.get("decoded_duration")
+        if not isinstance(vid,str) or not vid or not _number(d) or d<=0:
+            continue
+        if not isinstance(digest,str) or not re.fullmatch("[0-9a-f]{64}",digest) or digest in seen:
+            continue
+        seen.add(digest)
+        by_source[vid]+=min(d,clip_len)
+    seconds=sum(min(total,goal["per_source_cap"]) for total in by_source.values())
+    enough=len(by_source)>=max(3,goal["sources"]) and seconds>=goal["seconds"]*.75
+    return dict(seconds=round(seconds,2),sources=len(by_source),clips=len(seen),sufficient=enough)
 
 
 class VisualDuplicateSourceChanged(ValueError):

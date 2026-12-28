@@ -125,7 +125,7 @@ class FlowEngineTests(unittest.TestCase):
         )
         self.assertEqual(
             social_sources.prioritize_platforms("Playboi Carti", "rap", "opium edit"),
-            ("tiktok", "instagram", "youtube"),
+            ("tiktok", "youtube", "instagram"),
         )
 
     def test_measure_viral_reference_video_detects_real_cuts_and_color(self):

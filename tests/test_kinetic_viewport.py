@@ -410,7 +410,14 @@ class ContinuingTitleJoinTests(unittest.TestCase):
                 target=self.green(clean["frames"][i])
                 self.assertGreater(int(target.sum()),19000)
                 old_mask=self.green(old["frames"][i]);new_mask=self.green(new["frames"][i])
-                old_white=self.white(old["frames"][i]);new_white=self.white(new["frames"][i])
+                # Chroma subsampling can make a bright green edge also pass
+                # the white threshold in the *unlettered* control. Measure
+                # added ink against that exact decoded control for both arms.
+                control=clean["frames"][i].min(-1).astype(np.int16)
+                def added_ink(frame):
+                    return self.white(frame) & (frame.min(-1).astype(np.int16)>control+16)
+                old_white=added_ink(old["frames"][i])
+                new_white=added_ink(new["frames"][i])
                 old_ret.append(float((old_mask&target).sum()/target.sum()))
                 new_ret.append(float((new_mask&target).sum()/target.sum()))
                 old_core.append(int(old_white.sum()));new_core.append(int(new_white.sum()))

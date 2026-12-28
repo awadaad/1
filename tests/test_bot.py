@@ -4,6 +4,8 @@ import tempfile
 import unittest
 from unittest.mock import patch, Mock
 
+from tests.audio_fixture import library, recording
+
 
 class BotTests(unittest.TestCase):
     def test_pair_and_reject_updates(self):
@@ -65,6 +67,7 @@ class BotTests(unittest.TestCase):
             send('/status')
             self.assertIn('Checking channels',b.send.call_args.args[1])
             b.current=None
+            library(self,d,'Artist - Song',42)
             send('/song Artist - Song from 0:09.125')
             render=stack.enter_context(patch.object(e,'make_edit',side_effect=e.UserError('controlled stop')))
             (Path(d)/'Driver.mp4').touch()
@@ -191,6 +194,7 @@ class CommandAuditTests(unittest.TestCase):
             style=self.e.choose_edit_style(dict(opts),None,None,random.Random(1))
             captures.append((selected,dict(opts),kw.get('meta_title'),style))
             raise self.e.UserError('controlled stop before rendering')
+        library(self,self.folder,'Fixture Title',25)
         briefs=[('Maak een edit van 50 Cent 20s','50 Cent',20,None,None),
                 ('Porsche 911','Porsche 911',24,None,None),
                 ('Audi RS 6 Avant 12s','Audi RS 6 Avant',12,None,None),
@@ -385,6 +389,7 @@ class CommandAuditTests(unittest.TestCase):
         self.b.edit=Mock()
         self.message('/length 12')
         self.message('/pace slow')
+        library(self,self.folder,'Fixture A',16)
         self.message('/song Fixture A from 0:02.500')
         self.message('/watermark first')
         self.message('/again')
@@ -415,7 +420,8 @@ class CommandAuditTests(unittest.TestCase):
         import threading
         import hashlib
         local=self.folder/'local.mp4';local.touch()  # no actual media decoding
-        old=self.folder/'music_1_0123456789abcdef.ogg';old.write_bytes(b'old marker')
+        library(self,self.folder,'Explicit Fixture')
+        old=self.folder/'music_1_0123456789abcdef.ogg';recording(old)
         new=self.folder/'music_1_abcdef0123456789.ogg';new.write_bytes(b'new marker')
         self.b.cancel_flag=threading.Event()
         self.c.update(ai=False,music=str(old),secret='not for job storage',other_path='/unrelated/private/path')
@@ -424,7 +430,7 @@ class CommandAuditTests(unittest.TestCase):
         job=self.b.journal.pending()[0]
         snap=job['settings_snapshot']
         self.assertEqual(snap['music_upload'],old.name)
-        self.assertEqual(snap['music_upload_sha256'],hashlib.sha256(b'old marker').hexdigest())
+        self.assertEqual(snap['music_upload_sha256'],hashlib.sha256(old.read_bytes()).hexdigest())
         self.assertNotIn('secret',snap)
         self.assertNotIn('other_path',snap)
         self.assertNotIn(str(old),str(snap))
@@ -715,7 +721,8 @@ class CommandAuditTests(unittest.TestCase):
         work = self.folder/'work'; work.mkdir()
         inbox = self.folder/'input'; inbox.mkdir()
         source = inbox/'source.mp4'; source.write_bytes(b'placeholder video metadata')
-        saved = self.folder/'saved.wav'; saved.write_bytes(b'placeholder recording metadata')
+        library(self,self.folder,'Artist - Explicit')
+        saved = self.folder/'saved.wav'; recording(saved)
         self.c.update(music=str(saved), music_name='Saved track', ai=False)
         self.b.cancel_flag = threading.Event()
         self.b.mark_running = Mock()
@@ -918,8 +925,8 @@ class CommandAuditTests(unittest.TestCase):
         work=self.folder/'snapshot-work';work.mkdir()
         inbox=self.folder/'snapshot-input';inbox.mkdir()
         source=inbox/'source.mp4';source.write_bytes(b'placeholder source metadata')
-        first=self.folder/'music_1_0123456789abcdef.wav';first.write_bytes(b'first fixture metadata')
-        second=self.folder/'music_1_1111111111111111.wav';second.write_bytes(b'second fixture metadata')
+        first=self.folder/'music_1_0123456789abcdef.wav';recording(first)
+        second=self.folder/'music_1_1111111111111111.wav';recording(second,seconds=15)
         self.c.update(music=str(first),music_name='first',ai=False)
         self.b.cancel_flag=threading.Event()
         self.b.mark_running=Mock()

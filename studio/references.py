@@ -198,10 +198,11 @@ def canonical(row):
     site,ident=row.get("site"),str(row.get("id",""))
     if site=="yt" and re.fullmatch(r"[A-Za-z0-9_-]{11}",ident):
         return "yt:"+ident, "https://www.youtube.com/shorts/"+ident
-    if site=="tiktok" and re.fullmatch(r"[0-9]{10,30}",ident):
-        u=urlparse(str(row.get("url","")))
-        if u.scheme=="https" and u.netloc in ("www.tiktok.com","tiktok.com") and u.path.endswith("/video/"+ident):
-            return "tiktok:"+ident, "https://www.tiktok.com"+u.path
+    if site in ("tiktok","instagram"):
+        from .social_web import identity
+        pair=identity(row.get("url"),site)
+        if pair and pair[0]==ident:
+            return site+":"+ident,pair[1]
     return None
 
 def visual_allowed(row):
@@ -308,7 +309,7 @@ class Index:
                 data=json.loads(old[0]) if old else {}
                 data.update(id=str(row["id"]),site=row["site"],url=url)
                 for k,cap in (("title",160),("channel",100),("channel_id",100),("song",100),
-                              ("uploaded",16),("license",100)):
+                              ("uploaded",16),("license",100),("discovery",30),("matched_subject",120)):
                     if isinstance(row.get(k),str) and row[k].strip(): data[k]=row[k][:cap]
                 for k in ("views","likes","duration","details_checked","visual_checked"):
                     if finite(row.get(k))>0: data[k]=finite(row[k])
@@ -329,7 +330,7 @@ class Index:
         # Subject descriptions are model observations, not verified names or popularity.
         # Only actual measured local profiles get these additional search terms.
         ai=profile.get("ai",{})
-        words=tokens(" ".join([data.get("title",""),data.get("channel","")," ".join(data.get("tags",[])),
+        words=tokens(" ".join([data.get("title",""),data.get("channel",""),data.get("matched_subject","")," ".join(data.get("tags",[])),
                               " ".join(data.get("aliases",[])),ai.get("content",""),ai.get("color",""),
                               " ".join(ai.get("effects",[])), " ".join(ai.get("transitions",[]))]))
         self.db.execute("DELETE FROM terms WHERE key=?",(key,))
@@ -594,7 +595,7 @@ class Index:
             self._remember_local(key,path.stem)
         return self.profile(key,style,"local-authorized",source_group=source_group)
 
-    def ingest_local(self,root,measure,limit=4,progress=None,refresh_semantics=False):
+    def ingest_local(self,root,measure,limit=4,progress=None,refresh_semantics=False,*,category=None):
         """Read only explicitly configured local library files; hash once, never copy.
 
         Rotate bounded attempts so unreadable files cannot starve the rest.
@@ -614,6 +615,7 @@ class Index:
             if count>=limit: break
             pos=(offset+i)%len(paths)
             path=paths[pos]
+            title=(category+" "+path.stem if category else path.stem)[:160]
             try:
                 stat=path.stat()
                 cache_key=cursor+":"+path.name
@@ -626,7 +628,7 @@ class Index:
                 if record and record[0]:
                     existing=json.loads(record[0])
                     with self.db:
-                        self._remember_local(key,path.stem)
+                        self._remember_local(key,title)
                         self.db.execute("INSERT OR REPLACE INTO local_files VALUES(?,?,?,?)",(cache_key,stat.st_size,stat.st_mtime_ns,key))
                     if not refresh_semantics or existing.get("ai",{}).get("content"): continue
                 else:
@@ -639,7 +641,7 @@ class Index:
                 candidate=compact_profile(style,True)
                 if not candidate or (existing and not candidate.get("ai",{}).get("content")): continue
                 with self.db:
-                    self._remember_local(key,path.stem)
+                    self._remember_local(key,title)
                 if self.profile(key,style,"local-authorized"):
                     with self.db: self.db.execute("INSERT OR REPLACE INTO local_files VALUES(?,?,?,?)",(cache_key,stat.st_size,stat.st_mtime_ns,key))
             except (OSError,ValueError,TypeError):

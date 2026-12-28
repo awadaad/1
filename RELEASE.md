@@ -1,3 +1,9 @@
+# EditorAI 10.0.4-dev · local Director preview
+
+Built from [main at 7c3c775](https://github.com/awadaad/lplplwok/tree/7c3c7752ca8133fe2f0239716b45b47904c71228). Use the complete Windows preview ZIP and follow [Start here](START_HERE.md). Stop the previous bot, extract into a fresh folder and run **start_v10.bat**. Keep the old folder for rollback. The preview shares owner data, uses bootstrap 3 and data schema 1, and leaves managed release selection unchanged.
+
+The [change log](CHANGELOG.md) describes the runtime changes and [known issues](KNOWN_ISSUES.md) lists the evidence still needed. This is a private evaluation build. The following entries describe earlier releases.
+
 # EditorAI 10.0.2-dev, Windows Director preview
 
 Download the complete tag ZIP and follow [Start here](START_HERE.md). The launch command is **start_v10.bat**. This preview keeps bootstrap 3 and data schema 1. It leaves the managed version selection unchanged.

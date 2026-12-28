@@ -206,7 +206,7 @@ class Phase1ReliabilityTests(unittest.TestCase):
         o_ig = e.parse_opts("Porsche 911 platforms:instagram 12s")
         self.assertEqual(o_ig.get("platforms"), "instagram")
         self.assertEqual(e._resolve_platforms("instagram"), ("instagram",))
-        self.assertEqual(e._resolve_platforms("all"), ("tiktok", "instagram", "youtube"))
+        self.assertEqual(e._resolve_platforms("all"), ("tiktok", "youtube", "instagram"))
 
     def test_gather_footage_platforms_all_ingests_tiktok_and_instagram_raw_and_edit_dna(self):
         import editor_ai as e
@@ -477,23 +477,18 @@ class FullPipelineIntegrationE2ETests(unittest.TestCase):
             empty_lib.mkdir()
             clip = root / "clip.mp4"
             _make_synthetic_clip(clip, w=320, h=180, fps=30, duration_s=5.0, seed=7)
-            trending_wav = root / "fetched_trending.wav"
+            trending_wav = empty_lib / "Studio Fixture - Speed Check.wav"
             real_song = score.generate_starter_track("velocity_flow", duration_s=10.0, bpm=136.0, seed=99)
             e.write_wav(trending_wav, real_song["audio"])
 
             edit_dna = social_sources.extract_edit_dna([
                 {"id": "tiktok:8881", "platform": "tiktok", "views": 3_000_000, "likes": 420_000,
-                 "title": "Subject opium edit #opium #velocityedit", "song": "Playboi Carti - Sky",
+                 "title": "Subject opium edit #opium #velocityedit", "song": "Studio Fixture - Speed Check",
                  "duration": 14, "is_vertical": True},
                 {"id": "instagram:8882", "platform": "instagram", "views": 1_500_000, "likes": 210_000,
-                 "title": "Subject edit #opium", "song": "Playboi Carti - Sky",
+                 "title": "Subject edit #opium", "song": "Studio Fixture - Speed Check",
                  "duration": 15, "is_vertical": True},
             ])
-
-            fetched = []
-            def fake_fetch(cand, cache_dir, **_kw):
-                fetched.append(cand["title"])
-                return trending_wav
 
             out_mp4 = root / "trending_e2e.mp4"
             with patch.multiple(
@@ -512,16 +507,16 @@ class FullPipelineIntegrationE2ETests(unittest.TestCase):
                 res = e.render_candidate(
                     [str(clip)],
                     dict(topic="Subject", _music_brief="Subject opium edit 5s",
-                         _fetch_trending_fn=fake_fetch, ai=False, original=False,
+                         ai=False, original=False,
                          automusic=True, inspire=True, mode="montage", format="landscape",
                          length=5, pace="fast", sfx=False, captions=False, preview=False),
                     None, root / "w_trend", seed=5, meta_title="Subject", out_path=out_mp4,
                 )
             self.assertTrue(out_mp4.is_file())
-            self.assertTrue(fetched, "Trending song fetcher should have been called")
+            self.assertTrue(trending_wav.samefile(res["_music_path"]))
             self.assertEqual(res["sound"]["source"], picker.TRENDING_AUDIO_SOURCE)
             self.assertFalse(res["sound"].get("generated", False))
-            self.assertIn("Playboi Carti", res["sound"]["title"])
+            self.assertIn("Studio Fixture", res["sound"]["title"])
             self.assertIn("opium", str(res.get("blueprint", "")).lower())
 
             # Telegram /menu, /queue, and ux: inline callbacks

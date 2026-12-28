@@ -1,7 +1,9 @@
-# EditorAI v10 Windows pilot
+# EditorAI 10.0.4-dev · Windows Director preview
+
+[Start here](START_HERE.md) · [Changes](CHANGELOG.md) · [Limitations](KNOWN_ISSUES.md)
 
 To run the development snapshot, send `/stopbot` to any running installation
-and wait for shutdown. Extract the **whole** trusted GitHub branch ZIP. On a
+and wait for shutdown. Extract the **whole** trusted preview ZIP. On a
 fresh PC run `install_prerequisites.bat` first. Then open **start_v10.bat**
 under your usual Windows account. Leave its window open while editing.
 
@@ -16,7 +18,7 @@ for progress and `/stopbot` before switching back to the managed launcher.
 The pilot runs in the foreground without GitHub sign-in or release discovery.
 `/versions` reports its manifest ID. Version switches are disabled in this
 mode. Each distinct manifest creates a separate runtime. This snapshot reports
-engine 10.0.0-dev. Checksums detect damaged files and do not authenticate the
+engine 10.0.4-dev. Checksums detect damaged files and do not authenticate the
 download. Use an unmodified trusted ZIP. Engine/version readiness is distinct
 from actual owner GPU/Telegram execution and expert-human preference.
 
@@ -24,36 +26,16 @@ For a local test before pairing, run `py -3.12 -I -B pilot.py --check` from
 the extracted directory. This provisions missing runtimes, checks dependencies
 and renders two synthetic cuts with AI off. It does not contact Telegram.
 
-## v10 Studio Upgrade (Multi-Platform Discovery, AI Director Brain, GPU FX & Mastering)
+## What happens when you send a name
 
-- **Multi-platform TikTok + Instagram Reels + YouTube discovery (`studio/social_sources.py`)**: searches TikTok, Instagram Reels, and YouTube with graceful per-platform fallback (never bypassing CAPTCHAs/auth walls; browser cookies are strictly opt-in via `EDITOR_SOCIAL_COOKIES_BROWSER`). Ranks top-performing reference edits by views, engagement, and recency (`rank_top_performing_references`) to extract a performance-weighted **Top-Performer Style Fingerprint** (`edit_dna`). Target specific platforms via `/platforms all|tiktok|instagram|youtube` or `platforms:tiktok` in a brief.
-- **Open-Ended AI Director Brain & Continuous Style Synthesis (`studio/edit_styles.py`, `studio/director.py`, `studio/momentum.py`)**: synthesizes custom continuous style genomes (`synthesize_custom_style`) directly from real top-performing TikTok/IG/YT references, learned SQLite profiles, actual song acoustics (`sections.classify_song_vibe`), and open-ended user briefs (e.g., `opium`, `twixtor`, `y2k digicam`, `documentary`, `dark aura`) — never locked to a closed preset box. Enforces a strict **FX restraint budget** (clean cuts and intentional contrast holds remain the backbone) and feeds continuous `color_params` straight into `GPUFrameProcessor.grade_frame`.
-- **GPU-Accelerated Pro Visual FX & Smart 9:16 Framing (`studio/fx_engine.py`, `studio/gpu_compositor.py`, `studio/composition.py`, `studio/titles.py`)**: PyTorch CUDA acceleration via `GPUFrameProcessor` with transparent OpenCV/NumPy CPU fallback. Adds AE-style velocity S-curve time-remapping, spring-damped punch zooms, directional whip-pans with motion blur, continuous cinema color grades with halation (respecting `no glow`/`no flashes`), spring-damped vertical 9:16 reframing (`SpringCameraTracker`), and TikTok/Reels safe-margin kinetic typography (keeping the bottom 22% and right 15% UI zones clear).
-- **Trending Edit Song Research, Pro SFX & -14 LUFS Mastering (`studio/sound_design.py`, `studio/score.py`, `studio/picker.py`)**: when no song is specified, researches real trending songs used in top TikTok/Instagram/YouTube edits of the subject & category (`rank_trending_songs_from_edits`), fetches and auditions top candidates (`fetch_trending_audio`, disable with `EDITOR_ONLINE_MUSIC=0`), falls back #2 to local `music-library`, and uses a labeled procedural starter beat only as an offline last resort (`EDITOR_NO_STARTER_BEAT=1` disables). Includes sample-accurate 48 kHz risers, sub-bass impacts, stereo whip whooshes, dialogue ducking, 30 Hz high-pass, -14 LUFS loudness normalization, and -1.0 dBFS true-peak limiting.
-- **Interactive Telegram UX (`studio/telegram_ux.py`)**: `/menu` interactive settings keyboard (open-ended direction/auto-learn options + Format/Length/Platforms/Music controls), `/queue` job manager with per-job cancel buttons, and delivery cards with one-tap remix (`Faster`, `Smooth`, `Flip 9:16↔16:9`) and star-rating buttons alongside `Download HQ`, `Send HQ`, `Another version`, and `Delete`.
-- **Reliability & Windows Hygiene**: thread-safe atomic `config.json` writes, zero wasted B-roll YouTube searches unless `broll` is requested, RFC-compliant HTTP Range handling in `HQServer` (with no silent runtime `winget` installs), graceful wide/action footage fallback when `< 2s` of frontal close-up faces are detected (set `EDITOR_STRICT_ID=1` to enforce hard abort), and LF/CRLF-safe `.gitattributes` + startup diagnostics (`py -3.12 pilot.py --diagnostics`).
+1. EditorAI checks for a matching file or subject folder under `input`. A folder may include `brand.json` with approved text, shot roles, framing and a default style. A requested recording must decode and cover the requested duration before the editor starts remote footage acquisition.
+2. For web discovery, All prioritizes TikTok, YouTube and Instagram in that order for general briefs. The topic can move Instagram or YouTube to the front. The first requests run concurrently. Select a single provider with `/platforms`. Platforms can limit or block public requests. The bot reports incomplete coverage and uses actual local files when supplied.
+3. The editor weighs the brief, measured examples and the music. A caption can suggest a style. Only analyzed footage supplies measured editing patterns. It uses low-resolution observations to compare alternate shot assignments where possible, then renders and checks the finalists.
+4. The bot sends a preview and keeps the master on the PC. Tap **Why this edit?** to see the winning choices. Review identity, text and rights before posting. Technical checks cannot predict audience preference.
 
-## Managed release launcher
+Use `/diagnostics` to check the launcher or model, `/status` for progress, and `/cancel` to stop the active job. If local inference is unavailable, the editor can use the technical checks without Qwen visual review. Use `/ai on` once the model is available. See [the comparison protocol](evaluation/README.md) for controlled evaluation.
 
-## 10.0 Windows startup and status window
-
-Stop the old bot first with /stopbot in Telegram. Extract the entire new ZIP to a trusted local folder once. Engine updates leave the launcher in place, so the status window needs this launcher. If already paired, open the new start_editor_bot.bat and approve UAC with the same account. First-time users run setup_editor_bot.bat once. The window you opened stays visible as a read-only status window. It shows startup stages, the active version, Telegram reachability and launcher messages, with live progress in the title bar. The bot runs in a separate hidden process. Clicking, selecting text, Pause, Ctrl+C or closing the window only affect the window, never the bot or an edit. Close it at any time. Double-click start_editor_bot.bat again to reopen it. No administrator prompt appears while the bot runs. Background startup failures still appear in a Windows dialog. The editor and its tools inherit administrator rights.
-
-Use /diagnostics for the launcher version, model issue and last failure. Use /status for progress and /cancel for the current edit. The private owner can send /stopbot to finish active and queued work and exit. Start the batch file again to restart. Sleep and shutdown still interrupt work.
-
-If the local model cannot be verified, the editor warns the owner and continues with audio, motion and technical evaluation. It skips Qwen reasoning and visual review. After repairing the model, send /ai on and retry. Never clear a model pin without checking the replacement's provenance.
-
-[Review release and installation](RELEASE.md) · [All builds](https://github.com/awadaad/lplplwok/branches)
-
-
-
-[One-time setup and owner commands](UPDATES.md) explain the new launcher. After setup, double-click to update and start automatically. Use /versions in your private Telegram chat to pin, roll back or follow latest. Existing pins stay in effect.
-
-The editor now compares rendered transitions against decoded audio and can test one targeted clean cut. Automatic music compares existing authorized local recordings; it never downloads or fabricates a replacement. Explicit soundtracks take precedence. Check for a degraded status when the mix cannot be verified. See [the reproduction commands](evaluation/README.md#926-critique-and-soundtrack-reproduction).
-
-Fast montages now use attack-aware cuts and multi-frame opening review. See [the comparison protocol](evaluation/README.md) to reproduce the Telegram replay or prepare anonymous ballots against 9.24 and independent human submissions. The original 9.24 ZIP and the media kits are separate downloads.
-
-The Telegram editor and local CLI now share a candidate comparison pipeline. Read [limitations](KNOWN_ISSUES.md) before connecting accounts. This build is for private evaluation.
+**Launcher choice.** Run `start_v10.bat` for this extracted preview. The [managed launcher](UPDATES.md) uses its own build selection and may run another version. Stop one installation completely before starting the other.
 
 ## Rating delivered previews
 
@@ -69,7 +51,9 @@ effect exclusions suppress that effect. Explicit settings take priority.
 Use `/feedback` to see active corrections. `/style reset` clears corrections
 **and reference edits**. It leaves rating history and queued settings intact.
 
-## Telegram briefs on v10-creative-engine
+If you publish an edit, you can reply to its exact preview with `/result instagram 5000 75 40`. This records 5,000 views, 75% still watching at three seconds and 40% finishing. Feedback is optional and self-reported. The bot compares like-for-like clips in this chat only.
+
+## Telegram briefs
 
 - `Keva Mist edit` uses the full subject name. The editor checks available occupation and footage evidence. When those are inconclusive, music and motion can guide the edit.
 - `Transit dark cinematic aura edit 8s vertical no flashes from start` requests aura, reduced shake, a dark grade and portrait output. The last primary style before “edit” wins. An explicit `preset:drill` takes precedence unless excluded.
@@ -132,14 +116,9 @@ the edits folder. A lost upload acknowledgement can lead to a duplicate.
 
 Send `Transit 15s song: Artist - Title` for automatic section choice. Append `from 1:05.125` or `from 65.125s` for a precise offset into that recording. Use `from the start` for zero. If the remaining music is too short, request an earlier start or shorter duration. For a particular master, upload the audio first and send `Transit 15s from 1:05.125`. Save a default with `/song Artist - Title from 45s`. A one-off time or `best part` overrides the saved offset. Check with `/song` and clear with `/nomusic`. Use `/status` for stage and elapsed time, and `/cancel` to stop the active job. Restart the launcher for updates. Check the active version with `/versions`.
 
-## Windows 11
+## Local data
 
-1. Revoke the exposed bot token via BotFather's /revoke. Keep the replacement private. Never launch the original batch file.
-2. Extract this release into a new folder. Follow [Windows setup](UPDATES.md) and run `start_editor_bot.bat setup` from Command Prompt only if setup has not already succeeded. Keep the token and any pairing code private.
-3. Double-click start_editor_bot.bat for ordinary use. Send a subject or brief. Use /status and /cancel for jobs, /again to vary an edit, /feedback for history and /study for optional research.
-4. The default launcher data folder is %LOCALAPPDATA%\EditorAI. Find masters in edits and open .editor_cache\dashboard.html for trial history. Telegram receives the preview. HQ file transfer depends on size limits. Public links are disabled by default.
-
-Only process media you have permission to use. Discovery does not clear rights. Avoid public deployment until source licensing and authentication controls pass review.
+Keep the existing `%LOCALAPPDATA%\EditorAI` folder. Masters are in `edits` and trial history is in `.editor_cache\dashboard.html`. Keep your token and pairing code private. Only process media you have permission to edit. Public discovery does not clear rights.
 
 ## Local verification
 
@@ -159,9 +138,9 @@ The CLI uses the project directory unless EDITOR_DATA is set. The normal AI path
 
 ## Automatic song picker
 
-Send a brief such as “fast football edit” or “slow emotional piano edit”. With automatic music and research enabled, the editor uses relevant edit metadata and footage motion to audition recordings in the expressly authorized library. It scores excerpts for mood, energy, phrase boundaries and timing, reports the winning title, BPM and start time, and verifies the selected recording in the final mix. A trend is evidence of use only; no external audio is fetched. Configure EDITOR_MUSIC_LIBRARY or place authorized recordings in the music-library subfolder of EDITOR_DATA. A named song must match the exact recording or be uploaded. Missing tracks are reported, not reconstructed.
+Put authorized recordings in the `music-library` subfolder of `EDITOR_DATA` or set `EDITOR_MUSIC_LIBRARY`. The Windows ZIP includes five original recordings for an empty default library. A named track must match an available recording. Public usage and replay metadata can inform selection. Audio comes from your library, a Telegram upload, the approved source or an original track.
 
-A saved song, upload or explicit music instruction takes precedence. Use /nomusic to clear saved music, /automusic on to enable picking and /research off to skip new catalog and reference searches. Offline selection uses matching authorized local recordings; missing music is reported rather than synthesized. Use /automusic off to disable automatic picking. A Telegram /musicresearch request reports usage evidence separately.
+Use `/nomusic` to clear saved music, `/automusic on` to enable selection and `/automusic off` to disable it. See [music and timing](START_HERE.md#music-and-timing) for offsets, lyrics, hook markers and research settings.
 
 ## Windows prerequisite installer (development checkpoint)
 

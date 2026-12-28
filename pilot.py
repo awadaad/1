@@ -70,6 +70,39 @@ def install_vision(folder, fetch=None):
     use_vision(folder)
 
 
+# Optional, read-only media pack. The verified source snapshot pins every byte.
+ORIGINALS = {'Breakaway.flac': '6f94fa61b6a814b20f49fa3bef1fa4da8ecf0ed5f3e7f71fffbe2a95d2090007',  # pragma: allowlist secret
+ 'Breakaway.flac.json': 'b450bced5111859328a3b98c6c4c73a59196d39661649faf7c326adf13eecff0',  # pragma: allowlist secret
+ 'Current.flac': 'f745388cefa0b641300484c9826f77864fc85ec656b955cf7b419f34c0b8d2c6',  # pragma: allowlist secret
+ 'Current.flac.json': '97ee7fdf79cf25bfb42c5d375befe67ae6f432d030eba3fc2d4bf7a7db3b1042',  # pragma: allowlist secret
+ 'Facet.flac': 'ea22b62dab780094123d9d4040a99b04c85641a7fbca27111ef980b93ae6cf8c',  # pragma: allowlist secret
+ 'Facet.flac.json': 'd6f7c7d82ee29bcffd3c1885978c636342c14cb1702115abbfef7ba35ac0d67b',  # pragma: allowlist secret
+ 'Orbit.flac': '2d8d596860378131958041f931809d0225b0d8f5280c0184311269f94de8d302',  # pragma: allowlist secret
+ 'Orbit.flac.json': '8e662118405b3810d2bc31a88cf3e22526ebe62151402b16ad958547f9b549b6',  # pragma: allowlist secret
+ 'Torque.flac': '6c697e0bebebd597eba8807311a29d7d6fefff5a6ec86e5602eb0352932dfdbc',  # pragma: allowlist secret
+ 'Torque.flac.json': '2f5fc7f7d2dafe05fa7c0e74b30e22ccbc4c7f06671548989000c0d1ef7cd56e'}  # pragma: allowlist secret
+
+
+
+def use_originals(folder, data):
+    """Offer the shipped originals only while the owner's default library is empty."""
+    if os.getenv('EDITOR_MUSIC_LIBRARY') or os.getenv('EDITOR_NO_STARTER_BEAT','').strip().lower() in ('1','true','yes','on'):
+        return
+    pack = folder / 'Tracks'
+    if not pack.exists() or prereq._count_music_tracks(data/'music-library',limit=1):
+        return
+    u.safe(pack)
+    for name,digest in ORIGINALS.items():
+        path=u.safe(pack/name)
+        u.check(path.is_file() and path.stat().st_size<=5_000_000 and
+                hashlib.sha256(path.read_bytes()).hexdigest()==digest,
+                'Starter pack file missing or changed: '+name+'. Extract the ZIP to a fresh folder.')
+    # Never authorize additional files placed alongside the verified tracks.
+    u.check(set(p.name for p in pack.iterdir())==set(ORIGINALS),
+            'Keep custom recordings in the music-library folder. Extract a clean Tracks directory.')
+    os.environ['EDITOR_ORIGINALS_LIBRARY']=str(pack.resolve())
+
+
 class Snapshot:
     label = 'Read extracted development snapshot'
 
@@ -79,6 +112,7 @@ class Snapshot:
             path = folder
             for part in u.filename(name).split('/'):
                 path = u.safe(path / part)
+            u.check(path.is_file(), f'Missing release file {name}. Extract the entire ZIP into a new folder.')
             self.payload[name] = path.read_bytes()
         self.digest = hashlib.sha256(self.payload['SHA256SUMS']).hexdigest()
         self.key = self.digest[:40]
@@ -163,6 +197,7 @@ def run(home, folder, data, check_only=False):
     with u.locked(root):
         with u.locked(u.safe(root / 'engine-guard')):
             u.require_windows_media_tools()
+            use_originals(folder, data)
             use_vision(folder)
             startup_diagnostics(data)
             schema = u.safe(data / 'editor-schema.txt')
@@ -194,6 +229,7 @@ if __name__ == '__main__':
             print('OpenCV face tools verified. Restart EditorAI to use them.')
             sys.exit(0)
         if sys.argv[1:] == ['--diagnostics']:
+            use_originals(HERE, data)
             use_vision(HERE)
             diag = startup_diagnostics(data, out=print)
             sys.exit(0 if (diag['python']['ok'] and diag['ffmpeg']['ok']) else 1)

@@ -101,7 +101,7 @@ class RealGatherRoutingTests(unittest.TestCase):
         short_id=video(17)
         def entry(i,d=60,title=None):
             return dict(id=video(i),duration=d,title=title or f'Ava Star interview {i}',channel=f'channel{i}',site='yt')
-        def search(q,n,site):
+        def search(q,n,site,*,deadline=None):
             searched.append(q)
             if 'en concert' in q or 'Étoile' in q or 'meilleurs' in q or 'moments' in q:
                 return [entry(i) for i in range(10,17)]+[entry(17,20)]
@@ -168,7 +168,7 @@ class RealGatherRoutingTests(unittest.TestCase):
         from types import SimpleNamespace
         clock=[0.];attempts=[];messages=[];real_sh=e.sh
         def entry(i):return dict(id=video(i),duration=60,title=f'Ava Star interview {i}',channel=f'channel{i}',site='yt')
-        def search(q,n,site):return [entry(i) for i in range(5)]
+        def search(q,n,site,*,deadline=None):return [entry(i) for i in range(5)]
         def screen(cands,name,ref,progress,limit):
             selected=list(cands)[:limit]
             for x in selected:x.update(R=.8,Q=1.,cls='highly relevant',why=['candidate'],qwhy=['resolution'],dhash=None,meta={'max_h':1080})
@@ -288,7 +288,7 @@ class AcquisitionAdditionalControls(unittest.TestCase):
     def test_restricted_source_stops_new_search_and_acquisition_truthfully(self):
         import editor_ai as e
         calls=[];searches=[]
-        def search(q,n,site):
+        def search(q,n,site,*,deadline=None):
             searches.append(q)
             return [dict(id=video(i),title='Ava Star interview',channel=f'channel{i}',duration=60,site='yt') for i in range(5)]
         def screen(cands,name,ref,progress,limit):

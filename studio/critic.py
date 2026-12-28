@@ -817,7 +817,9 @@ def editorial_review(frames, fps, watch_result, plan):
     if not first.any():return None
     opening=float(np.mean(visible[first]))*min(1.,float(np.median(detail[first]))/(np.median(detail)+.1))
     arc=plan.get('creative') or {}
-    target=arc.get('arc')
+    # The final director curve may reflect the selected recording and
+    # matched references. Fall back to the requested shape for older jobs.
+    target=plan.get('energy_arc') or arc.get('arc')
     sim=None
     measured=np.array([np.median(group) for group in np.array_split(motion,4)])
     if target and len(target)==4 and np.ptp(measured)>.25 and np.ptp(target)>.05:

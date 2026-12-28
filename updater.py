@@ -649,18 +649,28 @@ def verify(files,version,sha):
         check(sep and name not in expected,'Invalid checksum record')
         expected[name]=digest
     if expected!=actual:
-        crlf_drift = [
-            n for n, data in files.items()
-            if n != 'SHA256SUMS' and expected.get(n) != actual.get(n)
-            and b'\r\n' in data
-            and hashlib.sha256(data.replace(b'\r\n', b'\n')).hexdigest() == expected.get(n)
-        ]
-        if crlf_drift:
-            raise Failure(
-                f'Release manifest mismatch ({len(crlf_drift)} file(s) have CRLF/LF line-ending drift, '
-                f'e.g. {crlf_drift[0]}; re-checkout with .gitattributes / git checkout -- .)'
-            )
-        raise Failure('Release manifest mismatch')
+        # Report only the bounded, already validated names in the supplied archive.
+        # Neither arbitrary manifest text nor file contents belong in a startup error.
+        changed, endings = [], []
+        for name in sorted(actual.keys() & expected.keys()):
+            if actual[name] == expected[name]:
+                continue
+            lf = files[name].replace(b'\r\n', b'\n')
+            if (hashlib.sha256(lf).hexdigest() == expected[name] or
+                    hashlib.sha256(lf.replace(b'\n', b'\r\n')).hexdigest() == expected[name]):
+                endings.append(name)
+            else:
+                changed.append(name)
+        issues = []
+        for label, group in (('Changed files', changed), ('CRLF/LF line-ending drift', endings),
+                             ('Files absent from manifest', sorted(actual.keys() - expected.keys()))):
+            if group:
+                issues.append(f"{label} ({len(group)}) " + ", ".join(group[:3]))
+        missing = len(expected.keys() - actual.keys())
+        if missing:
+            issues.append(f"Manifest entries missing from this build ({missing})")
+        raise Failure("Release manifest mismatch. " + ". ".join(issues) +
+                      ". Keep this folder and extract the complete verified ZIP into a new one.")
     fingerprint=hashlib.sha256(manifest).hexdigest()
     if version=='9.26-dev':
         check(sha==LEGACY and fingerprint==LEGACY_HASH,'Unrecognized legacy release')

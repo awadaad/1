@@ -1443,7 +1443,16 @@ class AIDirectorOrchestrator:
     def synthesize_reference_blueprint(self, references=None, edit_dna=None, fallback_style="velocity_flow"):
         """Stage 1: Distill top-performing TikTok/IG/YT references into a performance-weighted Reference DNA."""
         from .edit_styles import synthesize_reference_blueprint as _synth
-        return _synth(references=references, edit_dna=edit_dna, fallback_style=fallback_style)
+        from . import style_learning
+        dna=_synth(references=references, edit_dna=edit_dna, fallback_style=fallback_style)
+        labels=(edit_dna or {}).get("labels") if isinstance(edit_dna,dict) else None
+        if isinstance(labels,dict):
+            counts=labels.get("hint_counts") or {}
+            hints={k:v for k,v in (labels.get("hints") or {}).items() if k in style_learning.CUES
+                   and type(v) in (float,int) and math.isfinite(v) and 0<v<=1
+                   and type(counts.get(k)) is int and counts[k]>=2}
+            dna.update(hints=hints,hint_counts={k:counts[k] for k in hints})
+        return dna
 
     def direct_master_plan(
         self,
@@ -1458,6 +1467,7 @@ class AIDirectorOrchestrator:
         explicit_preset=None,
         exclusions=(),
         reference_profiles=(),
+        preferences=None, selected=None, variant=0, desired=None, previous_treatments=(),
     ):
         """Stage 2: Produce an open-ended, restrained Master Creative Plan before editing begins.
 
@@ -1503,6 +1513,17 @@ class AIDirectorOrchestrator:
         eff_energy = sv.get("energy", 0.5) if isinstance(sv.get("energy"), (int, float)) else 0.5
         eff_bpm = sv.get("bpm", 120.0) if isinstance(sv.get("bpm"), (int, float)) else 120.0
 
+        from . import treatments, style_learning
+        learned=style_learning.measured_lessons(reference_profiles)
+        if learned:
+            ref_dna.update(learned,basis="measured video")
+        ranked=treatments.rank_treatments(category,str(subject or ""),str(brief or ""),sv,footage_summary or {},
+                    exclusions or (),preferences or {},explicit_preset,selected,ref_dna,desired)
+        viable=[r for r in ranked[:5] if ranked[0]["score"]-r["score"]<1.6]
+        chosen=viable[variant%len(viable)] if viable else None
+        if previous_treatments and not explicit_preset:
+            chosen=next((r for r in viable if r["key"] not in previous_treatments),chosen)
+        focus=("immediate","anticipation","contrast","resolve")[variant%4]
         if explicit_preset:
             bp = select_blueprint(
                 subject=subject,
@@ -1531,6 +1552,33 @@ class AIDirectorOrchestrator:
                 exclusions=exclusions,
             )
 
+        # Continuous color, timing, masks and effect limits remain under the validated
+        # director. The shortlist supplies a subject-specific movement and shot arc.
+        if chosen:
+            treatment=treatments.get_blueprint(chosen["key"])
+            if not explicit_preset:
+                style_learning.shape_blueprint(treatment,learned)
+                song_arc=sv.get("arc")
+                if isinstance(song_arc,(list,tuple)) and len(song_arc)==4 and all(
+                        type(v) in (float,int) and 0<=v<=1 for v in song_arc):
+                    treatment["arc"]=[round(.76*x+.24*y,4) for x,y in zip(treatment["arc"],song_arc)]
+            if variant%4:
+                treatment["arc"][(0,0,1,3)[variant%4]]*=.72
+            for key in ("arc","categories","clean_cut_ratio","beat_spacing"):
+                if key in treatment:
+                    bp[key]=treatment[key]
+            if "avg_motion" in (footage_summary or {}) or explicit_preset:
+                # A specific subgenre from the user's brief can retain its own label
+                # while borrowing the chosen treatment's timing and movement.
+                from .edit_styles import _extract_custom_style_words, resolve_archetype_name
+                custom=any(not resolve_archetype_name(w) for w in _extract_custom_style_words(brief,subject))
+                bp["treatment"]=treatment["id"]
+                if explicit_preset or not custom:
+                    bp.update(id=treatment["id"],style_label=treatment["id"],display_name=treatment["style_label"])
+                bp["typography"].update(treatment["typography"])
+                look=treatment["color_grade"]["look"]
+                bp["color_grade"]["look"]={"porcelain":"neutral","archive":"film_warm","steel":"cold_steel",
+                         "electric":"clean_vivid","field":"clean_vivid","ink":"high_contrast_bw"}.get(look,look)
         rt = bp.get("runtime") or {}
         no_flash = bool(rt.get("no_flash")) or (bp["glow_flash_rules"].get("allow_flash") is False)
         no_glow = bool(rt.get("no_glow")) or (bp["glow_flash_rules"].get("allow_glow") is False)
@@ -1561,6 +1609,11 @@ class AIDirectorOrchestrator:
         if no_flash:
             base_restraint["max_flashes"] = 0
 
+        if chosen and ("avg_motion" in (footage_summary or {}) or explicit_preset):
+            base_restraint["clean_cut_ratio"]=max(float(base_restraint.get("clean_cut_ratio",0.)),bp["clean_cut_ratio"])
+            if bp["clean_cut_ratio"]>=.90:
+                base_restraint.update(max_flashes=0,max_shakes=0,allow_halation=False)
+                no_flash=no_glow=True
         sfx_restraint = (
             "minimal" if bp["id"] in ("cinematic_emotional", "kinetic_minimal") or sv.get("mood") in ("emotional", "smooth")
             else "punchy" if float(eff_energy) >= 0.75 and float(base_restraint.get("clean_cut_ratio", 0.7)) <= 0.68
@@ -1605,6 +1658,8 @@ class AIDirectorOrchestrator:
                     color_mood=ref_dna.get("color_mood"),
                 ),
                 footage_summary=footage_summary if isinstance(footage_summary, dict) else {},
+                creative_approach=focus,
+                measured_energy_shape=learned.get("shape"),
                 baseline_suggestion=dict(
                     style_id=base_plan["style_id"],
                     synthesis_mode=base_plan["synthesis_mode"],
@@ -1646,9 +1701,15 @@ class AIDirectorOrchestrator:
                 raw, None, allow_flash=not no_flash, allow_glow=not no_glow,
                 excluded_styles=excluded_ids, strict_styles=False,
             )
-            if validated is not None:
+            if validated is not None and not explicit_preset:
+                original_restraint=base_plan["restraint_budget"]
                 prev_color = base_plan.get("color_direction")
                 base_plan.update(validated)
+                budget=base_plan["restraint_budget"]
+                if "avg_motion" in (footage_summary or {}):
+                    budget["clean_cut_ratio"]=max(budget["clean_cut_ratio"],original_restraint["clean_cut_ratio"])
+                for key in ("max_flashes","max_shakes"):
+                    budget[key]=min(budget[key],original_restraint[key])
                 source = "ai_director"
                 ai_mode = "hybrid_reference_ai" if (ref_dna.get("sample_count", 0) > 0 or merged_refs) else "ai_synthesized"
                 base_plan["synthesis_mode"] = ai_mode
@@ -1707,6 +1768,7 @@ class AIDirectorOrchestrator:
             **base_plan,
             blueprint=bp,
             reference_dna=ref_dna,
+            considered=len(ranked),shortlist=ranked[:5],approach=focus,
             style_decision_summary=explain_style_decision(bp),
             schema=schema,
             source=source,
@@ -2125,10 +2187,17 @@ def critique_against_reference_dna(plan, reference_dna, master_plan=None, *, mus
     overall = round(max(0.0, min(100.0, raw_score - 0.35 * over_fx_penalty)), 2)
     passed = overall >= 68.0 and over_fx_penalty <= 12.0 and not (no_flash and flashes > 0) and not (no_glow and glows > 0)
     if not verdicts:
-        verdicts.append("coherent restrained edit aligned with top-performing reference DNA")
+        verdicts.append("no pacing, restraint or cut alignment issues detected")
+
+    target=ref.get("measured_shot_s")
+    distance=None
+    if type(target) in (float,int) and .12<=target<=6 and len(durs)>=3:
+        from statistics import median
+        distance=round(abs(math.log(median(durs)/target)),4)
 
     return dict(
         overall_score=overall,
+        reference_distance=distance,
         passed=passed,
         over_effecting_penalty=over_fx_penalty,
         metrics=dict(

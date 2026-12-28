@@ -9,9 +9,9 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from . import edit_styles
+from . import treatments, style_learning
 
-CATEGORIES=('product','technology','fashion','car','gym','performance','football','basketball','dance','other')
+CATEGORIES=('product','technology','fashion','car','gym','performance','football','basketball','dance','rap','drill',*style_learning.DOMAINS,'other')
 ROLES=('detail','action','signature','hero','wide','reaction','proof','reveal')
 FIELDS={'brand':34,'product':54,'tagline':65,'cta':40}
 
@@ -60,7 +60,7 @@ def read_brand(path):
 def validate(raw):
     if not isinstance(raw,dict) or not raw.get('brand'):
         raise ValueError('Include a brand name in brand.json.')
-    unknown=set(raw)-set(FIELDS)-{'category','accent','style','shots','length'}
+    unknown=set(raw)-set(FIELDS)-{'category','accent','style','shots','length','framing'}
     if unknown:
         raise ValueError('Unsupported field in brand.json: '+str(sorted(unknown)[0])[:50])
     out={}
@@ -79,7 +79,7 @@ def validate(raw):
         raise ValueError('Use a six-digit hex color for accent, e.g. #D7BA83.')
     out['accent']=accent
     if 'style' in raw:
-        out['style']=edit_styles.resolve_archetype_name(raw['style'])
+        out['style']=treatments.resolve_archetype_name(raw['style'])
         if not out['style']:raise ValueError('Unknown campaign style.')
     if 'length' in raw:
         if type(raw['length'])!=int or not 5<=raw['length']<=180:raise ValueError('Use 5 to 180 seconds for campaign length.')
@@ -90,6 +90,17 @@ def validate(raw):
         raise ValueError('Use shot filenames and known roles in brand.json.')
     out['shots']={k.casefold():v for k,v in roles.items()}
     if len(out['shots'])!=len(roles):raise ValueError('Duplicate shot name in brand.json.')
+    framing=raw.get('framing',{})
+    if not isinstance(framing,dict) or len(framing)>80:
+        raise ValueError('Use a filename map for protected framing.')
+    if framing:
+        out['framing']={}
+        for name,span in framing.items():
+            if (not isinstance(name,str) or not name or len(name)>255 or re.search(r'[/\\:]',name)
+                or name.casefold() in out['framing'] or not isinstance(span,list) or len(span)!=2
+                or any(type(v) not in (int,float) or not 0<=v<=1 for v in span) or span[0]>=span[1]):
+                raise ValueError('For each filename give [left,right] between 0 and 1.')
+            out['framing'][name.casefold()]=list(span)
     return out
 
 
@@ -100,7 +111,7 @@ def configure(options, pack):
     if not any(opts.get(k) for k in ('style_archetype','intent','preset','style_profile','template')):
         desired=pack.get('style')
         if desired:
-            preset=edit_styles.get_blueprint(desired)['legacy_preset']
+            preset=treatments.get_blueprint(desired)['legacy_preset']
             if preset not in (opts.get('excluded_presets') or ()):
                 opts.update(style_archetype=desired,preset=preset)
     if not opts.get('length_set') and 'length' in pack:
@@ -240,6 +251,47 @@ def empty_side(bgr):
     return 'center'
 
 
+def protected_span(path,pack):
+    """The owner can protect an off-centre mark, including on an unlabelled shot."""
+    supplied=pack.get("framing",{}).get(Path(path).name.casefold())
+    if supplied:
+        return tuple(supplied)
+    if classify(path,pack)=="signature" and pack.get("category") in ("product","technology","car","fashion"):
+        return (.28,.72)
+    return None
+
+
+class ProtectedView:
+    """Hold a horizontal region through a portrait conversion without distorting lettering.
+
+    If the mark is wider than a full-height crop, blend the upper and lower
+    edges into a dark matte. Never duplicate a line of type in a reflection.
+    """
+    def __init__(self,width,height,span):
+        self.w,self.h=width,height
+        self.span=span
+        self.mask=None
+
+    def compose(self,frame,index):
+        h,w=frame.shape[:2]
+        lo,hi=self.span
+        wide=min(w,max(math.ceil(h*self.w/self.h),math.ceil(hi*w)-int(lo*w)))
+        left=min(w-wide,max(0,round(((lo+hi)*w-wide)/2)))
+        high=min(self.h,max(1,round(h*self.w/wide)))
+        crop=cv2.resize(frame[:,left:left+wide],(self.w,high),
+                        interpolation=cv2.INTER_AREA if wide>self.w else cv2.INTER_LINEAR)
+        if high==self.h:
+            return crop
+        top=(self.h-high)//2
+        if self.mask is None or self.mask[0]!=high:
+            ramp=max(1,min(min(top,self.h-top-high),round(high*.13)))
+            y=np.arange(self.h,dtype=np.float32)
+            t=np.clip(np.minimum(y-top+1,top+high-y)/ramp,0.,1.)
+            self.mask=(high,(t*t*(3.-2.*t))[:,None,None])
+        canvas=cv2.copyMakeBorder(crop,top,self.h-top-high,0,0,cv2.BORDER_REPLICATE)
+        return (np.array((18,11,7),np.float32)*(1.-self.mask[1])+canvas*self.mask[1]+.5).astype(np.uint8)
+
+
 class Lockup:
     """Place approved type once, without chasing the product while the camera moves."""
     def __init__(self,pack,width,height,duration):
@@ -248,6 +300,7 @@ class Lockup:
         self.start=duration-self.span
         self.pack=pack
         self.position=None
+        self.lower=height>1.3*width
         self.lines=[]
         self.votes=[]
         self.back=np.zeros((height,width,3),np.uint8)
@@ -256,6 +309,7 @@ class Lockup:
     def layout(self,position):
         width,height=self.w,self.h
         pack=self.pack
+        if self.lower:position="center"
         self.position=position
         beside=position!='center'
         base=min(width,height*1.58)
@@ -273,16 +327,23 @@ class Lockup:
         if beside:
             positions=[.413,.51,.603,.677] if len(keys)>=3 else [.454,.56,.56,.57]
             if len(keys)==1:positions[0]=.5
+        if self.lower:
+            positions=[.598,.664,.718,.766] if len(keys)>=3 else [.626,.692,.696,.7]
+            if len(keys)==1:positions[0]=.662
         for idx,(key,scale,track,col) in enumerate((
             ('brand',.064,.19,(250,248,243)),('product',.018,.23,accent),
             ('tagline',.022,.038,(233,235,239)),('cta',.016,.13,accent))):
             if pack.get(key):
-                size=base*scale*(1.38 if portrait else 1.)
+                size=base*scale*((1.5 if idx==0 else 1.77) if portrait else 1.)
                 if beside:
-                    size=width*(.046,.0138,.0164,.0136)[idx]
+                    size=width*(.049,.0195,.0225,.0195)[idx]
                 self.lines.append((idx,*_line(width,height,pack[key],size,positions[idx],track,col,idx==0,
                                               portrait,position)))
-        if beside:
+        if self.lower:
+            # Leave the top of the live product visible above the closing copy.
+            ramp=np.clip((np.linspace(0,1,height,dtype=np.float32)-.322)/.29,0.,1.)
+            self.scrim=(ramp*ramp*(3.-2.*ramp)*.94)[:,None,None]
+        elif beside:
             # Protect the product. Blend a soft scrim on the text side only.
             ramp=np.clip((np.linspace(0,1,width,dtype=np.float32)-.57)/.19,0.,1.)
             if position=='left':ramp=ramp[::-1]
@@ -301,7 +362,7 @@ class Lockup:
                 placement='center'
             self.layout(placement)
         fade=_smooth((q-.066)/.245)
-        if self.position=='center':
+        if self.position=='center' and not self.lower:
             weight=.91*fade
             frame=cv2.addWeighted(bgr,1.-weight,self.back,weight,0)
         else:

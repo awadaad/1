@@ -144,9 +144,44 @@ class BriefTests(unittest.TestCase):
             self.assertEqual(classify(opts), ('performance', 'occupation'))
             opts.pop('facts')
             self.assertEqual(classify(opts, ['Rap set', 'Rap battle']), ('rap', 'title consensus'))
-            self.assertEqual(classify(opts, ['Rap set', 'Rap set!']), ('football', 'sound or hook'))
+            self.assertEqual(classify(opts, ['Rap set', 'Rap set!']), ('other', 'insufficient evidence'))
             self.assertEqual(classify(dict(name=name), ['Rap show', 'Rap show 2', 'NBA play', 'NBA goals']),
                              ('other', 'insufficient evidence'))
+
+    def test_recording_is_never_visual_evidence_for_an_unknown_subject(self):
+        for label in ("song", "music", "sound", "audio", "track", "liedje", "nummer", "muziek"):
+            for sep in (":", "="):
+                with self.subTest(label=label, sep=sep):
+                    text = f"Vale Fern {label}{sep} Coffee Instagram"
+                    opts = self.editor.parse_opts(text)
+                    self.assertEqual(opts.get("song"), "Coffee Instagram")
+                    self.assertEqual(self.editor.subject_evidence(dict(opts, name="Vale Fern", topic=text)),
+                                     ("other", "insufficient evidence"))
+                    self.assertEqual(self.editor.platform_order("Vale Fern", "other", text, "all"),
+                                     ("tiktok", "youtube", "instagram"))
+        self.assertEqual(self.editor.subject_category({"name":"Vale Fern","song":"Coffee"},
+                         ["Vale Fern live track: coffee", "Vale Fern edit song: coffee"]), "other")
+        self.assertEqual(self.editor.subject_category({"name":"Vale Fern","hook":"Football","song":"Coffee"}), "football")
+
+    def test_subject_context_before_music_genre(self):
+        choose = self.editor.subject_category
+        examples = {"Cordless drill product demo":"product", "drill press":"product",
+                    "Drill rapper":"drill", "UK drill":"drill", "Football drill":"football",
+                    "skateboarding":"sports"}
+        for label, category in examples.items():
+            with self.subTest(label=label):
+                self.assertEqual(choose({"name":label}), category)
+        self.assertEqual(choose({"name":"Vale Fern","facts":[("WORK","professional skateboarder")]}), "sports")
+        self.assertEqual(choose({"name":"Drill rapper","_campaign":{"category":"product"}}), "product")
+
+    def test_requested_source_format_and_explicit_provider(self):
+        rank = self.editor.platform_order
+        for brief in ("car documentary", "car interview", "car podcast"):
+            self.assertEqual(rank("Sports car", "car", brief, "all"), ("youtube", "tiktok", "instagram"))
+        self.assertEqual(rank("Car", "car", "Car without interviews", "all")[0], "instagram")
+        self.assertEqual(rank("Car", "car", "Car interview for TikTok", "all")[0], "tiktok")
+        self.assertEqual(rank("Car", "car", "documentary", "instagram"), ("instagram",))
+        self.assertEqual(rank("Car", "car", "track: Documentary", "all")[0], "instagram")
 
     def test_broll_cannot_establish_identity(self):
         metadata = {k:dict(title='Rap set '+k, broll=True) for k in ('one','two')}

@@ -2,7 +2,7 @@
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -94,7 +94,7 @@ class StartupDiagnosticsTests(unittest.TestCase):
             }
 
             def fake_run(cmd, **kwargs):
-                exe = Path(cmd[0]).name.lower()
+                exe = PureWindowsPath(cmd[0]).name.lower()
                 if exe == 'ffmpeg.exe':
                     return SimpleNamespace(
                         returncode=0,
@@ -187,6 +187,20 @@ class StartupDiagnosticsTests(unittest.TestCase):
             self.assertIn('CPU fallback', rendered)
             self.assertIn('built-in starter beats', rendered)
 
+    def test_originals_in_startup_checks_honor_library_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/'Original.flac').write_bytes(b'fixture')
+            def check(**override):
+                env=dict(PATH='',EDITOR_ORIGINALS_LIBRARY=str(root),**override)
+                info=prereq.collect_startup_diagnostics(root/'data',environ=env,
+                    which=lambda name:None,query_ollama_api=lambda:(False,[]))
+                return info['music_library']
+            self.assertIn("1 EditorAI Originals",check()['detail'])
+            self.assertFalse(check()['uses_starter_beats'])
+            self.assertEqual(check(EDITOR_MUSIC_LIBRARY=str(root/'other'))['originals_count'],0)
+            self.assertIn("disabled",check(EDITOR_NO_STARTER_BEAT="true")['detail'])
+
     def test_ollama_offline_manifest_discovery_finds_local_qwen_tags(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -255,6 +269,37 @@ class WindowsSnapshotAndRepoIdentityTests(unittest.TestCase):
         with patch.object(u.Github, 'api', side_effect=[good, []]):
             self.assertEqual(u.Github().releases(), {})
 
+    def test_mixed_manifest_failures_name_changed_files_and_preserve_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            files = self._build_snapshot_dir(folder)
+            batch = 'start_editor_bot.bat'
+            (folder / batch).write_bytes((folder / batch).read_bytes().replace(b'\r\n', b'\n'))
+            for name in ('README.md', 'editor_ai.py'):
+                (folder / name).write_bytes(b'unexpected payload\n')
+            original = (folder / 'SHA256SUMS').read_bytes()
+            with patch.object(pilot, 'FILES', files), self.assertRaises(u.Failure) as raised:
+                pilot.Snapshot(folder)
+            msg = str(raised.exception)
+            self.assertIn('Changed files (2) README.md, editor_ai.py', msg)
+            self.assertIn('CRLF/LF line-ending drift (1) start_editor_bot.bat', msg)
+            self.assertNotIn('unexpected payload', msg)
+            self.assertEqual((folder / 'SHA256SUMS').read_bytes(), original)
+            self.assertEqual((folder / 'editor_ai.py').read_bytes(), b'unexpected payload\n')
+
+    def test_only_archive_names_are_printed_for_unknown_manifest_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            files = self._build_snapshot_dir(folder)
+            manifest = folder / 'SHA256SUMS'
+            manifest.write_bytes(manifest.read_bytes().replace(b'  README.md\n', b'  hidden-note.py\n'))
+            with patch.object(pilot, 'FILES', files), self.assertRaises(u.Failure) as raised:
+                pilot.Snapshot(folder)
+            msg = str(raised.exception)
+            self.assertIn('Files absent from manifest (1) README.md', msg)
+            self.assertIn('Manifest entries missing from this build (1)', msg)
+            self.assertNotIn('hidden-note', msg)
+
     def test_pilot_snapshot_verifies_windows_lf_crlf_and_detects_crlf_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -272,7 +317,7 @@ class WindowsSnapshotAndRepoIdentityTests(unittest.TestCase):
 
                 # Simulate arbitrary content tampering (not line-ending drift).
                 (folder / 'editor_ai.py').write_bytes(b'VERSION = "10.0.0-dev"\n# tampered\n')
-                with self.assertRaisesRegex(u.Failure, r'^Release manifest mismatch$'):
+                with self.assertRaisesRegex(u.Failure, r'^Release manifest mismatch.*Changed files \(1\) editor_ai\.py'):
                     pilot.Snapshot(folder)
 
                 # write_manifest regenerates exact LF SHA256SUMS matching every file.

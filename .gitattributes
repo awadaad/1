@@ -6,6 +6,13 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
 
+# Preserve shipped CRLF bytes identically in git archives and checkouts for SHA256SUMS.
+/install_face_tools.bat -text
+/install_prerequisites.bat -text
+/setup_editor_bot.bat -text
+/start_editor_bot.bat -text
+/start_v10.bat -text
+
 # Binary media, audio, image, font, archive, database, and model weight files.
 *.mp4 binary
 *.mov binary

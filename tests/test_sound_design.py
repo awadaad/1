@@ -453,51 +453,21 @@ class TrendingEditMusicTests(unittest.TestCase):
         for t in titles:
             self.assertNotIn("original", t.lower())
 
-    def test_fetch_trending_audio_respects_env_cache_and_ytdlp_fallback(self):
-        cand = {
-            "title": "INTERWORLD - METAMORPHOSIS",
-            "query": "INTERWORLD - METAMORPHOSIS official audio",
-            "source_url": "https://www.tiktok.com/@b/video/2",
-        }
-        # 1. EDITOR_ONLINE_MUSIC=0 disables download completely
-        with patch.dict(os.environ, EDITOR_ONLINE_MUSIC="0"), patch.object(
-            picker.subprocess, "run", side_effect=AssertionError("must not invoke yt-dlp")
-        ):
-            self.assertIsNone(picker.fetch_trending_audio(cand, self.home))
+    def test_trend_match_uses_an_exact_authorized_file_only(self):
+        library=self.home/"authorized"
+        library.mkdir()
+        candidate={"title":"Test Artist - Test Song"}
+        with patch.dict(os.environ,EDITOR_MUSIC_LIBRARY=str(library)), patch("subprocess.run",side_effect=AssertionError):
+            self.assertIsNone(picker.fetch_trending_audio(candidate,self.home))
+            (library/"Test Artist - Test Song slowed.wav").write_bytes(b"variant")
+            self.assertIsNone(picker.fetch_trending_audio(candidate,self.home))
+            allowed=library/"Test Artist - Test Song.wav"
+            allowed.write_bytes(b"fixture")
+            self.assertEqual(picker.fetch_trending_audio(candidate,self.home),allowed)
+            (library/"Test Artist - Test Song.mp3").write_bytes(b"second variant")
+            self.assertIsNone(picker.fetch_trending_audio(candidate,self.home))
 
-        # 2. Downloads via yt-dlp fallback to ytsearch3 when source_url fails, then caches
-        calls = []
-
-        def fake_run(cmd, **kw):
-            calls.append(list(cmd))
-            target = cmd[-1]
-            out_tmpl = cmd[cmd.index("-o") + 1]
-            if target.startswith("ytsearch3:"):
-                out_file = Path(out_tmpl.replace("%(ext)s", "m4a"))
-                out_file.write_bytes(b"FAKE_M4A_AUDIO_PAYLOAD_" * 120)
-                return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
-            return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"tiktok rate limited")
-
-        with patch.dict(os.environ, EDITOR_MUSIC_LIBRARY=str(self.home / "empty-lib")), patch.object(
-            picker.subprocess, "run", side_effect=fake_run
-        ):
-            fetched = picker.fetch_trending_audio(cand, self.home, ytdlp_prefix=["mock-ytdlp"], timeout=30)
-            self.assertIsNotNone(fetched)
-            self.assertTrue(fetched.is_file())
-            self.assertEqual(fetched.suffix, ".m4a")
-            self.assertEqual(fetched.parent, self.home / "trending_audio")
-            self.assertEqual(len(calls), 2)
-            self.assertIn("--max-filesize", calls[0])
-            self.assertIn("25M", calls[0])
-            self.assertEqual(calls[0][-1], cand["source_url"])
-            self.assertEqual(calls[1][-1], f"ytsearch3:{cand['query']}")
-
-            # Second call hits cache without invoking yt-dlp again
-            cached = picker.fetch_trending_audio(cand, self.home, ytdlp_prefix=["mock-ytdlp"], timeout=30)
-            self.assertEqual(cached, fetched)
-            self.assertEqual(len(calls), 2)
-
-    def test_resolve_automatic_soundtrack_three_tier_priority(self):
+    def test_trend_credit_competes_on_fit_before_starter_fallback(self):
         # Populate local library so we prove Priority 1 (real trending song) beats BOTH library and starter
         lib = self.home / "music-library"
         lib.mkdir()
@@ -545,9 +515,9 @@ class TrendingEditMusicTests(unittest.TestCase):
         def fake_fit(mus, seconds, energy, style):
             return (1.6, dict(start=0.0, why="genuine drop at 25%"))
 
-        # Priority 1: Online trending wins over local library & starter beat
+        # A credited local match wins on comparable fit. The library competes too.
         msgs = []
-        with patch.dict(os.environ, EDITOR_MUSIC_LIBRARY=str(lib)):
+        with patch.dict(os.environ, EDITOR_MUSIC_LIBRARY=str(lib),EDITOR_ONLINE_MUSIC="1"):
             mus, sound = picker.resolve_automatic_soundtrack(
                 self.home, self.home, "Ronaldo phonk edit", 0.85, None, [], 8.0, [], True,
                 fake_prepare, fake_fit, None, msgs.append, 1,
@@ -557,7 +527,7 @@ class TrendingEditMusicTests(unittest.TestCase):
                 fetch_trending_fn=lambda cand, cdir: trending_file,
             )
         self.assertIsNotNone(mus)
-        self.assertEqual(sound["source"], "trending edit research")
+        self.assertEqual(sound["source"], picker.TRENDING_AUDIO_SOURCE)
         self.assertEqual(sound["title"], "KSLV Noh - Override")
         self.assertEqual(sound["platforms"], ["instagram", "tiktok"])
         self.assertEqual(sound["uses"], 2)
@@ -565,6 +535,16 @@ class TrendingEditMusicTests(unittest.TestCase):
         self.assertIn("vibe", sound)
         self.assertIn(sound["vibe"]["mood"], sections.VALID_SONG_MOODS)
         self.assertTrue(sound["trend_reason"])
+        self.assertEqual(len(sound["auditions"]),2)
+        with patch.dict(os.environ, EDITOR_MUSIC_LIBRARY=str(lib),EDITOR_ONLINE_MUSIC="1"):
+            def stronger_fit(mus,seconds,energy,style):
+                value=3.0 if Path(mus["path"])==local_track else .12
+                return value,dict(start=0.,why="test")
+            _,better=picker.resolve_automatic_soundtrack(
+                self.home,self.home,"Ronaldo phonk edit",.85,None,[],8.,[],True,
+                fake_prepare,stronger_fit,None,msgs.append,1,category="football",
+                edit_dna=edit_dna,fetch_trending_fn=lambda cand,cdir:trending_file)
+            self.assertEqual(better["title"],local_track.stem)
 
         # Priority 2: Offline / EDITOR_ONLINE_MUSIC=0 falls back to authorized local library
         with patch.dict(os.environ, EDITOR_MUSIC_LIBRARY=str(lib), EDITOR_ONLINE_MUSIC="0"):
@@ -690,7 +670,10 @@ class SectionsDropAndVibeTests(unittest.TestCase):
         for st, exp_mood in expected_moods.items():
             mus = score.generate_starter_track(st, duration_s=10.0, seed=1)
             vibe = picker.classify_song_vibe(mus, title=st)
-            self.assertEqual(set(vibe.keys()), {"bpm", "energy", "drop_sharpness", "has_quiet_intro", "mood", "genre_hints"})
+            self.assertEqual(set(vibe.keys()), {"bpm", "energy", "drop_sharpness", "has_quiet_intro", "mood", "genre_hints", "arc"})
+            if vibe["arc"] is not None:
+                self.assertEqual(len(vibe["arc"]),4)
+                self.assertTrue(all(0 <= q <= 1 for q in vibe["arc"]))
             self.assertIn(vibe["mood"], sections.VALID_SONG_MOODS)
             self.assertEqual(vibe["mood"], exp_mood)
             self.assertTrue(0.0 <= vibe["energy"] <= 1.0)

@@ -389,6 +389,8 @@ def rank_sections(mus, length, candidates=None, *, hz=100.0, target_energy=None,
             i0 = max(0, int(round(s * hz)))
             i1 = min(len(en), max(i0 + 1, int(round((s + length) * hz))))
             seg = en[i0:i1]
+            if len(seg)==0 or not np.isfinite(seg).all():
+                continue
             mean_e = float(np.mean(seg))
             dyn_e = float(np.percentile(seg, 90) - np.percentile(seg, 10))
             base = 0.85 * mean_e + 0.45 * dyn_e
@@ -425,7 +427,7 @@ _GENRE_PATTERNS = (
 def classify_song_vibe(mus, title="", tags=()):
     """Classify the musical vibe of an analyzed or generated track for style planning.
 
-    Returns ``{bpm, energy, drop_sharpness, has_quiet_intro, mood, genre_hints}``
+    Returns ``{bpm, energy, arc, drop_sharpness, has_quiet_intro, mood, genre_hints}``
     where ``mood`` is strictly one of:
     ``"aggressive" | "dark" | "hype" | "emotional" | "smooth" | "energetic"``.
     """
@@ -449,20 +451,27 @@ def classify_song_vibe(mus, title="", tags=()):
     # 1. Measure normalized energy in [0.0, 1.0]
     energy = None
     en_seg = None
+    arc = None
     if acc is not None and acc.get("energy") is not None:
         en_all = np.asarray(acc["energy"], dtype=np.float64)
         if en_all.ndim == 1 and len(en_all) >= 4:
-            en_all = np.nan_to_num(en_all, nan=0.0, posinf=0.0, neginf=0.0)
             hz = 100.0
             i0 = max(0, int(round(start * hz)))
             i1 = min(len(en_all), int(round((start + length) * hz))) if length > 0 else len(en_all)
-            en_seg = en_all[i0:max(i0 + 1, i1)]
-            # Accent energy is already roughly [0, 1]; clamp cleanly
-            p95 = float(np.percentile(en_seg, 95))
-            raw_e = float(np.mean(en_seg))
-            if p95 > 1.5:
-                raw_e = raw_e / p95
-            energy = float(np.clip(raw_e, 0.0, 1.0))
+            observed = en_all[i0:i1]
+            if len(observed) and np.isfinite(observed).all():
+                en_seg = observed
+                p05,p95 = np.percentile(en_seg,[5,95])
+                scale = float(p95) if p95>1.5 else 1.
+                energy = float(np.clip(np.mean(en_seg)/scale, 0.0, 1.0))
+                # Avoid turning small fluctuations in a flat excerpt into a
+                # dramatic arc. All four sections must have real observations.
+                if (len(en_seg)>=80 and len(en_seg)>=length*hz*.98 and
+                        p95-p05>=.06*scale):
+                    bins=np.array([np.mean(part) for part in np.array_split(en_seg,4)])
+                    if np.ptp(bins)>=.035*scale:
+                        relative=(bins-p05)/(p95-p05)
+                        arc=np.clip(.55*relative+.45*bins/scale,.05,1.).round(4).tolist()
 
     if energy is None and rms_arr is not None:
         rms = np.asarray(rms_arr, dtype=np.float64)
@@ -471,12 +480,17 @@ def classify_song_vibe(mus, title="", tags=()):
             lo_b = max(0, int(math.floor(start * 2.0)))
             hi_b = min(len(rms), int(math.ceil((start + length) * 2.0))) if length > 0 else len(rms)
             sub_rms = rms[lo_b:max(lo_b + 1, hi_b)]
-            mean_db = float(np.mean(sub_rms))
-            energy = float(np.clip((mean_db + 42.0) / 32.0, 0.0, 1.0))
+            if len(sub_rms):
+                mean_db = float(np.mean(sub_rms))
+                energy = float(np.clip((mean_db + 42.0) / 32.0, 0.0, 1.0))
 
     if energy is None and mus.get("audio") is not None:
-        aud = np.asarray(mus["audio"], dtype=np.float64)
-        if aud.size > 0:
+        aud = np.asarray(mus["audio"])
+        if dur>0 and length>0:
+            rate=len(aud)/dur
+            aud=aud[max(0,round(rate*start)):round(rate*(start+length))]
+        if aud.size > 0 and np.isfinite(aud).all():
+            aud=aud.astype(np.float64,copy=False)
             rms_lin = float(np.sqrt(np.mean(aud * aud)) + 1e-12)
             db = 20.0 * math.log10(rms_lin)
             energy = float(np.clip((db + 42.0) / 32.0, 0.0, 1.0))
@@ -598,6 +612,7 @@ def classify_song_vibe(mus, title="", tags=()):
     return {
         "bpm": round(float(bpm), 2),
         "energy": round(float(energy), 4),
+        "arc": arc,
         "drop_sharpness": round(float(drop_sharpness), 4),
         "has_quiet_intro": bool(has_quiet_intro),
         "mood": mood,

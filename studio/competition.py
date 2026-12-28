@@ -351,6 +351,25 @@ def review_pair(first, second, leader_rank, rank_now, brief, ask, enabled, audit
     return votes[0], "visual comparison"
 
 
+def closer_reference_cadence(old, new):
+    """Tie break only for matched, automatic edits with a reliable measured target."""
+    def evidence(result):
+        plan=(result or {}).get("creative_plan") or {}
+        lesson=plan.get("learned") or {}
+        check=(result or {}).get("director_critique") or {}
+        distance=check.get("reference_distance")
+        target=lesson.get("measured_shot_s")
+        if (lesson.get("scope")!="subject" or lesson.get("measurements",0)<2 or
+                lesson.get("weight",0)<.5 or not plan.get("automatic_cadence") or
+                check.get("passed") is not True or type(distance) not in (float,int) or
+                not math.isfinite(distance) or distance<0 or type(target) not in (float,int) or
+                not .12<=target<=6):
+            return None
+        return target,distance
+    a,b=evidence(old),evidence(new)
+    return bool(a and b and a[0]==b[0] and b[1]+.08<a[1])
+
+
 def prefers_challenger(score, best_rank, critique):
     # Defense in depth: no future caller may bypass the technical gate by
     # passing a valid-looking critique directly.
@@ -815,12 +834,13 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
     policy_stop="bounded candidate limit reached" if adaptive else "explicit candidate count completed"
     job = uuid.uuid4().hex
     memo=analysis_memo if analysis_memo is not None else (AnalysisMemo() if count>1 else None)
-    report, best, best_rank = {}, None, None
+    report, best, best_rank, winner = {}, None, None, None
     # Hold at most the provisional winner and the independent technical leader
     # as full results. Other completed trials retain only lightweight review
     # inputs and audit records, not render closures or large arrays.
     technical_result, technical_rank, technical_trial = None, None, None
     review_inputs, pairs = {}, {}
+    research_cache = {}  # One subject search per request, shared by competing cuts.
     master_paths={}   # local candidate outputs only; not serialized into the audit
     failed_trials = []
     resumed_trials=[]
@@ -850,6 +870,14 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
                 if progress:progress(f"Testing one more candidate: {continuation['kind']} (limit {limit})",stage=True)
             attempted_count=i+1
             settings = dict(opts, preview=False, _treatment_index=i, _anticipate=bool(i%2), _design_variant=(i>0 or count==1))
+            # Compare distinct openings and ideas under identical constraints.
+            # Only completed alternatives from this job can influence the next.
+            previous=[r.get("creative_plan") for r in report.values() if isinstance(r.get("creative_plan"),dict)]
+            if previous:
+                settings["_previous_treatments"]=tuple(c.get("treatment_family") or c.get("treatment") for c in previous)
+                settings["_previous_openings"]=tuple(c["source_ids"][0] for c in previous if c.get("source_ids"))
+            if opts.get("inspire",True):
+                settings["_research_cache"]=research_cache
             if memo is not None:
                 settings['_analysis_memo']=memo
             proposal = dict(source='original planner', pace=opts.get('pace','auto'))
@@ -988,7 +1016,10 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
                 record["objective_continuation"]=continuation
             review_inputs[i]=dict(candidate={k:result.get(k) for k in ("_color_review_sheet","_color_review","_sequence_sheet","_sequence_review","ai")},
                                   measurements=evidence(result,metrics) if enabled and count>1 and result.get("ai") else None)
-            if technical_rank is None or score<technical_rank:
+            cadence_fit=(not rescue_ids and score==technical_rank and closer_reference_cadence(technical_result,result))
+            if cadence_fit:
+                record["technical_tie_break"]="closer to measured reference cadence"
+            if technical_rank is None or score<technical_rank or cadence_fit:
                 technical_result,technical_rank,technical_trial=result,score,i
             critique = None
             if best:
@@ -1021,7 +1052,10 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
                            (job,i,json.dumps(record,default=float)))
             if best is None or not within_comparison_window(technical_rank,best_rank):
                 best,best_rank,winner=technical_result,technical_rank,technical_trial
-            elif within_comparison_window(technical_rank,score) and prefers_challenger(score,best_rank,critique):
+            elif (within_comparison_window(technical_rank,score) and
+                    (prefers_challenger(score,best_rank,critique) or
+                     (cadence_fit and score==best_rank and not critique and
+                      closer_reference_cadence(best,result)))):
                 best,best_rank,winner=result,score,i
             single_candidate=result['mode']=='talk' or opts.get('template')
             result=restored=None  # discard nonselected full results before the next render

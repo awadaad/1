@@ -1894,6 +1894,15 @@ def plan_arc_beats(
         elif gentle_track and phase in ("drop", "climax", "cascade"):
             target_energy = round(max(0.42, target_energy - 0.22), 3)
 
+        arc=bp.get("arc")
+        if isinstance(arc,(tuple,list)) and len(arc)==4:
+            # Interpolate across the actual running time, retaining the sudden impact of a real drop.
+            position=min(3.,max(0.,2*(t0+t1)/max(.001,duration)-.5))
+            left=int(position)
+            desired=arc[left]+(position-left)*(arc[min(left+1,3)]-arc[left])
+            target_energy=round(max(.12,min(1.,.55*target_energy+.45*desired)),3)
+            if phase=="drop":
+                target_energy=max(.80,target_energy)
         target_framing = _PHASE_TARGET_FRAMING[phase]
         if bp["id"] == "automotive_ramp" and phase in ("build", "cascade"):
             target_framing = "macro" if (i % 2 == 1) else "wide"
@@ -2673,7 +2682,7 @@ def _extract_custom_style_words(brief: str | None, subject: str | None) -> list[
     raw = re.sub(r'(?i)\b(?:no|without|not|avoid|skip|never|zonder)\s+(?:a\s+|an\s+|any\s+)?[\w-]+(?:\s+[\w-]+)?', " ", raw)
     raw = re.sub(r"\b\d+(?:\.\d+)?\s*(?:s|sec|secs|seconds|fps|bpm)\b", " ", raw, flags=re.IGNORECASE)
     raw = re.sub(r"\b(?:preset|platforms?|format|length|song)\s*:\s*\S+", " ", raw, flags=re.IGNORECASE)
-    subj_tokens = {w.casefold() for w in re.findall(r"[a-z0-9]+", str(subject or ""))}
+    subj_tokens = {w.casefold() for w in re.findall(r"[a-z0-9]+", str(subject or "").casefold())}
     words: list[str] = []
     for tok in re.findall(r"[a-z0-9]+", raw.casefold()):
         if len(tok) < 2 or tok.isdigit() or tok in _BRIEF_STOPWORDS or tok in subj_tokens:

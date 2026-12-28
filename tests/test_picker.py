@@ -322,6 +322,7 @@ class Picker(unittest.TestCase):
         def metadata(valid=True):
             beats=np.arange(0.,20.,.5)
             return dict(path=str(recording),dur=20.,period=.5,bpm=120.,beats_abs=beats,
+                audio=np.repeat(np.asarray([0.]*16+[.07]*16+[0.]*8 if valid else [0.]*40),24000),
                 strength_abs=np.zeros(len(beats)),rms=([-99.]*16+[-23.]*16+[-99.]*8 if valid else [-99.]*40),
                 drop_abs=None,phrases_abs=np.array([]),downbeats_abs=np.array([]),
                 sections_abs=[],acc=None)

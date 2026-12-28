@@ -7,7 +7,7 @@ with transparent OpenCV/NumPy CPU fallback and tight GPU/CPU parity.
 from __future__ import annotations
 
 import math
-from typing import Sequence
+from typing import Any, Sequence
 
 import cv2
 import numpy as np

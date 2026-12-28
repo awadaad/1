@@ -1,5 +1,14 @@
 # Known issues and release blockers
 
+## Director preview 10.0.4-dev
+
+- A name alone may be ambiguous. Similar captions can still repeat one claim. Owner-supplied campaign categories take precedence. Review subjects before publishing.
+- Public web results can be empty, rate limited, stale or inaccessible. Provider order describes search priority. It cannot guarantee usable video or clear publishing rights.
+- Candidate clips can be unverified. Review identities, speech, product claims and rights before publishing. Without the local vision model the editor relies on technical checks and deterministic decisions.
+- The pre-render comparison uses small frame samples. A low technical fault count cannot establish emotional impact or professional quality.
+- A named recording must be available locally or uploaded. Unavailable replay metadata falls back to local section analysis. Long edits require a sufficiently long track.
+- Live Telegram delivery, Windows GPU behavior, cancellation under load and performance against independent professional edits still need target-machine and human evaluation.
+
 ## Generated titles
 
 The title filter checks formatting and whether numbers appear in the subject

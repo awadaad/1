@@ -1,5 +1,20 @@
 # Changelog
 
+## 10.0.4-dev Director preview
+
+- Keep the subject category independent of explicit recording titles. Apply the same song markers in request parsing, caption learning, query planning, style scoring and platform priority. Measured audio still shapes rhythm and style.
+- Distinguish tool demos, football drills, skateboarding and drill music. Give interview and documentary requests priority on YouTube. Keep the requested platform restrictions.
+- Report changed files and LF or CRLF drift at startup. Reject mismatches without printing file contents or rewriting any files.
+
+## 10.0.3-dev Director preview
+
+- Route exact local subject folders and approved brand copy through the Telegram job. Reuse campaign settings for remixes. Check named music and uploads before remote footage search.
+- Prioritize all allowed providers by topic. Accept Instagram Reel references and distinguish available candidates from verified footage. Separate subject relevance from presentation preferences.
+- Compare distinct shot assignments using decoded observations. Keep the final treatment, musical curve, shot times and closing hold available to the editorial review. Preserve measured pacing when music lacks a meter.
+- Protect wide product lettering in portrait, keep motion visible behind closing copy and stabilize detailed crops. Remove automatic extra zoom on already framed footage.
+- Record optional viewer retention against the delivered preview. Keep user preferences private to the chat. Report bundled originals at startup.
+- Preserve the exact bytes of Windows launchers when Git creates a ZIP. Keep bootstrap 3 and data schema 1.
+
 ## 10.0.2-dev Director preview
 
 - Respect quoted titles, explicit start samples, time ranges, version labels and embedded tags. Find repeated musical sections, read local lyrics and cue files, and match optional public timing metadata.

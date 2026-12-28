@@ -162,6 +162,8 @@ class SubjectRoutingTests(unittest.TestCase):
              mock.patch.object(editor, "ai_json", return_value=dict(subject="Mara Vale",descriptor="dreamy")), \
              mock.patch.object(editor, "library_load", return_value=[]), \
              mock.patch.object(editor, "gather_footage", side_effect=editor.UserError("controlled stop")) as search:
+            from tests.audio_fixture import library
+            library(self,folder,"Artist - Track",80)
             bot = editor.Bot.__new__(editor.Bot)
             bot.cfg = {"chats": {"1": {"ai": True}}}
             bot.current = None

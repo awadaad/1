@@ -382,16 +382,25 @@ def collect_startup_diagnostics(data_dir=None, *, environ=None, run=None, which=
         base_data = Path(env.get('EDITOR_DATA') or Path(default_root) / 'EditorAI')
     music_dir = Path(env.get('EDITOR_MUSIC_LIBRARY') or base_data / 'music-library')
     track_count = _count_music_tracks(music_dir)
-    uses_starter = track_count == 0
+    disabled = env.get('EDITOR_NO_STARTER_BEAT','').strip().lower() in ('1','true','yes','on')
+    originals = env.get('EDITOR_ORIGINALS_LIBRARY')
+    shipped = (_count_music_tracks(Path(originals)) if originals and not disabled
+               and not track_count and not env.get('EDITOR_MUSIC_LIBRARY') else 0)
+    uses_starter = not (track_count or shipped or disabled)
     if track_count > 0:
         music_detail = f'{track_count} track(s) found in {music_dir}'
         music_action = ''
+    elif shipped:
+        music_detail = f'{shipped} EditorAI Originals available. Add your own tracks in {music_dir}'
+        music_action = ''
     else:
-        music_detail = f'0 tracks in {music_dir} — will use built-in starter beats'
+        suffix = 'starter beats disabled' if disabled else 'will use built-in starter beats'
+        music_detail = f'0 tracks in {music_dir} — {suffix}'
         music_action = f'Add MP3/WAV/FLAC tracks to {music_dir} (or set EDITOR_MUSIC_LIBRARY) to use your own songs.'
     music_info = dict(
         path=str(music_dir),
         track_count=track_count,
+        originals_count=shipped,
         uses_starter_beats=uses_starter,
         detail=music_detail,
         action=music_action,
@@ -418,7 +427,7 @@ def format_startup_diagnostics(diag):
         ('JS runtime (yt-dlp)', 'OK' if diag['js_runtime']['ok'] else 'WARN', diag['js_runtime']['detail'], diag['js_runtime']['action']),
         ('Ollama + Qwen3-VL', 'OK' if diag['ollama']['ok'] else 'WARN', diag['ollama']['detail'], diag['ollama']['action']),
         ('GPU VRAM', 'OK' if diag['gpu']['available'] else 'INFO', diag['gpu']['detail'], diag['gpu']['action']),
-        ('Music library', 'OK' if not diag['music_library']['uses_starter_beats'] else 'INFO',
+        ('Music library', 'OK' if diag['music_library']['track_count'] or diag['music_library'].get('originals_count') else 'INFO',
          diag['music_library']['detail'], diag['music_library']['action']),
     ]
     for label, status, detail, action in rows:
