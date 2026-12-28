@@ -496,6 +496,9 @@ def ffmpeg_frames(path, w, h, start=None, dur=None, pre_vf="", fps=None):
             pass
 
 
+_ORIG_FFMPEG_FRAMES = ffmpeg_frames
+
+
 def load_audio(path, sr, ch, start=None, dur=None, *, decode_status=None):
     cmd = [FFMPEG, "-v", "error", "-nostdin"]
     if start is not None:
@@ -9665,6 +9668,7 @@ def camera(p, t, T, pi):
 
 
 _DIS = None
+_DIS_HD = None
 
 
 @lru_cache(maxsize=16)
@@ -9689,7 +9693,13 @@ def _same_temporal_scene(a, b):
             a.ndim != 3 or a.shape[2] != 3 or min(a.shape[:2]) < 8):
         return False
     try:
-        aa, bb = (cv2.resize(f, (64, 64), interpolation=cv2.INTER_AREA) for f in (a, b))
+        h, w = a.shape[:2]
+        if h > 192 or w > 192:
+            sy, sx = max(1, h // 128), max(1, w // 128)
+            aa = cv2.resize(a[::sy, ::sx], (64, 64), interpolation=cv2.INTER_AREA)
+            bb = cv2.resize(b[::sy, ::sx], (64, 64), interpolation=cv2.INTER_AREA)
+        else:
+            aa, bb = (cv2.resize(f, (64, 64), interpolation=cv2.INTER_AREA) for f in (a, b))
         delta = cv2.absdiff(aa, bb).astype(np.float32)
         avg = float(delta.mean())
         if avg > 35 or float((delta.max(axis=2) > 48).mean()) > 0.60:
@@ -9720,10 +9730,12 @@ def _gpu_base_grid(w, h, dev):
     g = _GPU_GRID_CACHE.get(key)
     if g is None:
         import torch
+        sx, sy = 2.0 / max(1, w - 1), 2.0 / max(1, h - 1)
         gx = torch.arange(w, device=dev, dtype=torch.float32).view(1, 1, w).expand(1, h, w)
         gy = torch.arange(h, device=dev, dtype=torch.float32).view(1, h, 1).expand(1, h, w)
-        g = (gx, gy, 2.0 / max(1, w - 1), 2.0 / max(1, h - 1))
-        if len(_GPU_GRID_CACHE) > 8:
+        base_norm = torch.stack([gx * sx - 1.0, gy * sy - 1.0], dim=-1).contiguous()
+        g = (gx, gy, sx, sy, base_norm)
+        if len(_GPU_GRID_CACHE) > 12:
             _GPU_GRID_CACHE.clear()
         _GPU_GRID_CACHE[key] = g
     return g
@@ -9739,7 +9751,7 @@ def _gpu_flow_warp_blend(a, b, flow_a, flow_b, alpha, v0=None, v1=None, sign_a=-
         import torch.nn.functional as F
         dev = proc.device
         h, w = a.shape[:2]
-        gx, gy, sx, sy = _gpu_base_grid(w, h, dev)
+        gx, gy, sx, sy, _ = _gpu_base_grid(w, h, dev)
         with torch.no_grad():
             a_w = a if a.flags.writeable else np.array(a, copy=True)
             b_w = b if b.flags.writeable else np.array(b, copy=True)
@@ -9771,7 +9783,64 @@ def _gpu_flow_warp_blend(a, b, flow_a, flow_b, alpha, v0=None, v1=None, sign_a=-
                 out = wa + (wb - wa) * w_b
             else:
                 out = wa * (1.0 - alpha) + wb * alpha
-            return out.clamp_(0.0, 255.0).add_(0.5).clamp_(0.0, 255.0).to(torch.uint8).squeeze(0).permute(1, 2, 0).cpu().numpy()
+            return out.clamp_(0.0, 255.0).add_(0.5).clamp_(0.0, 255.0).to(torch.uint8).squeeze(0).permute(1, 2, 0).contiguous().cpu().numpy()
+    except Exception:
+        return None
+
+
+def _gpu_flow_interp_cached(a, b, alpha, holder):
+    """CUDA-resident optical-flow pull-up: uploads source frames + low-res flow ONCE per pair,
+    upscales flow on GPU, and caches normalized displacement tensors across warm sub-frames."""
+    global _DIS_HD
+    try:
+        proc = gpu_compositor.get_gpu_processor("auto")
+        if proc is None or getattr(proc, "backend", "cpu") != "cuda":
+            return None
+        import torch
+        import torch.nn.functional as F
+        dev = proc.device
+        h, w = a.shape[:2]
+        _, _, sx, sy, base_norm = _gpu_base_grid(w, h, dev)
+        cached = holder.get("_gpu_flow")
+        with torch.no_grad():
+            if cached is None:
+                if _DIS_HD is None:
+                    _DIS_HD = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
+                sc = 0.5 if w > 1300 else (0.75 if w > 700 else 1.0)
+                if sc != 1.0:
+                    sw, sh = max(16, int(round(w * sc))), max(16, int(round(h * sc)))
+                    ga = cv2.cvtColor(cv2.resize(a, (sw, sh), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2GRAY)
+                    gb = cv2.cvtColor(cv2.resize(b, (sw, sh), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2GRAY)
+                else:
+                    sw, sh = w, h
+                    ga = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY)
+                    gb = cv2.cvtColor(b, cv2.COLOR_BGR2GRAY)
+                fab = _DIS_HD.calc(ga, gb, None)
+                fba = _DIS_HD.calc(gb, ga, None)
+                a_w = a if a.flags.writeable else np.array(a, copy=True)
+                b_w = b if b.flags.writeable else np.array(b, copy=True)
+                ta = torch.from_numpy(a_w).to(dev, non_blocking=True).float().permute(2, 0, 1).unsqueeze(0)
+                tb = torch.from_numpy(b_w).to(dev, non_blocking=True).float().permute(2, 0, 1).unsqueeze(0)
+                f_ab = torch.from_numpy(fab).to(dev, non_blocking=True).permute(2, 0, 1).unsqueeze(0)
+                f_ba = torch.from_numpy(fba).to(dev, non_blocking=True).permute(2, 0, 1).unsqueeze(0)
+                if sw != w or sh != h:
+                    f_ab = F.interpolate(f_ab, size=(h, w), mode="bilinear", align_corners=False)
+                    f_ba = F.interpolate(f_ba, size=(h, w), mode="bilinear", align_corners=False)
+                kx = (float(w) / sw) * sx
+                ky = (float(h) / sh) * sy
+                scale_vec = torch.tensor([kx, ky], device=dev, dtype=torch.float32).view(1, 2, 1, 1)
+                fab_n = (f_ab * scale_vec).permute(0, 2, 3, 1).contiguous()
+                fba_n = (f_ba * scale_vec).permute(0, 2, 3, 1).contiguous()
+                cached = (ta, tb, fab_n, fba_n)
+                holder["_gpu_flow"] = cached
+            ta, tb, fab_n, fba_n = cached
+            al = float(alpha)
+            ga = base_norm - al * fab_n
+            gb = base_norm - (1.0 - al) * fba_n
+            wa = F.grid_sample(ta, ga, mode="bilinear", padding_mode="border", align_corners=True)
+            wb = F.grid_sample(tb, gb, mode="bilinear", padding_mode="border", align_corners=True)
+            out = wa * (1.0 - al) + wb * al
+            return out.clamp_(0.0, 255.0).add_(0.5).clamp_(0.0, 255.0).to(torch.uint8).squeeze(0).permute(1, 2, 0).contiguous().cpu().numpy()
     except Exception:
         return None
 
@@ -9782,6 +9851,10 @@ def flow_interp(a, b, alpha, holder):
     if not _temporal_pair_allowed(a, b, holder):
         return a if alpha < 0.5 else b
     h, w = a.shape[:2]
+    if h * w >= 250000 and holder.get("flow") is None:
+        gpu_out = _gpu_flow_interp_cached(a, b, alpha, holder)
+        if gpu_out is not None:
+            return gpu_out
     if holder.get("flow") is None:
         if _DIS is None:
             _DIS = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
@@ -10341,6 +10414,100 @@ def subject_path(path, s, span, prior_cx, fw_ratio, prior_w=0.0, probes=None):
 
 
 
+def _gpu_flow_interp2_cached(a, b, alpha, holder):
+    """CUDA-resident occlusion-aware Super SloMo optical-flow synthesis (DIS_MEDIUM + var5):
+    computes FB occlusion consistency and upscaling on GPU ONCE per pair and caches 4-channel
+    (BGR + visibility) tensors for ~3ms warm slow-motion sub-frames."""
+    global _DIS2
+    try:
+        proc = gpu_compositor.get_gpu_processor("auto")
+        if proc is None or getattr(proc, "backend", "cpu") != "cuda":
+            return None
+        import torch
+        import torch.nn.functional as F
+        dev = proc.device
+        h, w = a.shape[:2]
+        _, _, sx, sy, base_norm = _gpu_base_grid(w, h, dev)
+        cached = holder.get("_gpu_flow2")
+        with torch.no_grad():
+            if cached is None:
+                if _DIS2 is None:
+                    _DIS2 = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+                    try:
+                        _DIS2.setVariationalRefinementIterations(5)
+                    except Exception:
+                        pass
+                sc = 0.5 if w > 1300 else (0.75 if w > 700 else 1.0)
+                if sc != 1.0:
+                    sw, sh = max(16, int(round(w * sc))), max(16, int(round(h * sc)))
+                    ga = cv2.cvtColor(cv2.resize(a, (sw, sh), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2GRAY)
+                    gb = cv2.cvtColor(cv2.resize(b, (sw, sh), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2GRAY)
+                else:
+                    sw, sh = w, h
+                    ga = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY)
+                    gb = cv2.cvtColor(b, cv2.COLOR_BGR2GRAY)
+                f01_np = _DIS2.calc(ga, gb, None)
+                f10_np = _DIS2.calc(gb, ga, None)
+                a_w = a if a.flags.writeable else np.array(a, copy=True)
+                b_w = b if b.flags.writeable else np.array(b, copy=True)
+                ta = torch.from_numpy(a_w).to(dev, non_blocking=True).float().permute(2, 0, 1).unsqueeze(0)
+                tb = torch.from_numpy(b_w).to(dev, non_blocking=True).float().permute(2, 0, 1).unsqueeze(0)
+                f01_s = torch.from_numpy(f01_np).to(dev, non_blocking=True).permute(2, 0, 1).unsqueeze(0)
+                f10_s = torch.from_numpy(f10_np).to(dev, non_blocking=True).permute(2, 0, 1).unsqueeze(0)
+                # Forward-backward occlusion consistency on GPU at proxy flow scale (sh, sw)
+                _, _, sx_s, sy_s, bg_s = _gpu_base_grid(sw, sh, dev)
+                s_vec = torch.tensor([sx_s, sy_s], device=dev, dtype=torch.float32).view(1, 2, 1, 1)
+                g01 = bg_s + (f01_s * s_vec).permute(0, 2, 3, 1)
+                g10 = bg_s + (f10_s * s_vec).permute(0, 2, 3, 1)
+                back = F.grid_sample(f10_s, g01, mode="bilinear", padding_mode="border", align_corners=True)
+                fwd = F.grid_sample(f01_s, g10, mode="bilinear", padding_mode="border", align_corners=True)
+                e0 = torch.linalg.vector_norm(f01_s + back, dim=1, keepdim=True)
+                e1 = torch.linalg.vector_norm(f10_s + fwd, dim=1, keepdim=True)
+                mag = 0.5 * (torch.linalg.vector_norm(f01_s, dim=1, keepdim=True) + torch.linalg.vector_norm(f10_s, dim=1, keepdim=True))
+                tol = 0.5 + 0.05 * mag
+                v01 = torch.cat([torch.exp(-(e0 - tol).clamp(min=0.0)), torch.exp(-(e1 - tol).clamp(min=0.0))], dim=1)
+                v01 = proc._gaussian_blur_tensor(v01, 2.0)
+                if sw != w or sh != h:
+                    f01_u = F.interpolate(f01_s, size=(h, w), mode="bilinear", align_corners=False)
+                    f10_u = F.interpolate(f10_s, size=(h, w), mode="bilinear", align_corners=False)
+                    v01_u = F.interpolate(v01, size=(h, w), mode="bilinear", align_corners=False)
+                else:
+                    f01_u, f10_u, v01_u = f01_s, f10_s, v01
+                kx = (float(w) / sw) * sx
+                ky = (float(h) / sh) * sy
+                k_vec = torch.tensor([kx, ky], device=dev, dtype=torch.float32).view(1, 2, 1, 1)
+                f01_n = (f01_u * k_vec).permute(0, 2, 3, 1).contiguous()
+                f10_n = (f10_u * k_vec).permute(0, 2, 3, 1).contiguous()
+                # Pack BGR + visibility into 4-channel tensors so one grid_sample warps both
+                ta_v0 = torch.cat([ta, v01_u[:, 0:1]], dim=1).contiguous()
+                tb_v1 = torch.cat([tb, v01_u[:, 1:2]], dim=1).contiguous()
+                cached = (ta_v0, tb_v1, f01_n, f10_n)
+                holder["_gpu_flow2"] = cached
+            ta_v0, tb_v1, f01_n, f10_n = cached
+            t = float(alpha)
+            om = 1.0 - t
+            ga = base_norm + (-om * t) * f01_n + (t * t) * f10_n
+            gb = base_norm + (om * om) * f01_n + (-t * om) * f10_n
+            wa_all = F.grid_sample(ta_v0, ga, mode="bilinear", padding_mode="border", align_corners=True)
+            wb_all = F.grid_sample(tb_v1, gb, mode="bilinear", padding_mode="border", align_corners=True)
+            wa, va = wa_all[:, :3], wa_all[:, 3:4]
+            wb, vb = wb_all[:, :3], wb_all[:, 3:4]
+            wa_ = om * (va + 0.08)
+            wb_ = t * (vb + 0.08)
+            w_b = wb_ / (wa_ + wb_)
+            # Photometric disocclusion gate (exact parity with CPU path)
+            p_err = (wa - wb).abs().mean(dim=1, keepdim=True) * (1.0 / 255.0)
+            p_err = F.avg_pool2d(p_err, kernel_size=7, stride=1, padding=3)
+            disagree = ((p_err - 0.085) * (1.0 / 0.155)).clamp_(0.0, 1.0)
+            u_t = max(0.0, min(1.0, (t - 0.36) / 0.28))
+            w_near = u_t * u_t * (3.0 - 2.0 * u_t)
+            w_b = w_b * (1.0 - 0.85 * disagree) + w_near * (0.85 * disagree)
+            out = wa + (wb - wa) * w_b
+            return out.clamp_(0.0, 255.0).add_(0.5).clamp_(0.0, 255.0).to(torch.uint8).squeeze(0).permute(1, 2, 0).contiguous().cpu().numpy()
+    except Exception:
+        return None
+
+
 def flow_interp2(a, b, alpha, holder):
     """Better in-between frames: bidirectional flow (DIS, finer preset), flow AT the in-between time
     (Super SloMo approximation), forward-backward consistency -> per-pixel visibility, occlusion-aware blend.
@@ -10349,6 +10516,10 @@ def flow_interp2(a, b, alpha, holder):
     if not _temporal_pair_allowed(a, b, holder):
         return a if alpha < 0.5 else b
     h, w = a.shape[:2]
+    if h * w >= 250000 and holder.get("flow2") is None:
+        gpu_out = _gpu_flow_interp2_cached(a, b, alpha, holder)
+        if gpu_out is not None:
+            return gpu_out
     if holder.get("flow2") is None:
         if _DIS2 is None:
             _DIS2 = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
@@ -10421,6 +10592,71 @@ def _source_frame_position(tau, fps):
     return float(nearest) if abs(target-nearest)<=1e-7 else target
 
 
+def _prefetch_frames(gen, maxsize=4):
+    """Bounded 1-thread frame prefetcher overlapping FFmpeg decode with GPU/CPU rendering."""
+    q = queue.Queue(maxsize=maxsize)
+    stop = threading.Event()
+    eof = object()
+    parent_activity = getattr(globals().get("_WORKER_AI"), "activity", None)
+
+    def _run():
+        worker_ai = globals().get("_WORKER_AI")
+        if worker_ai is not None and parent_activity is not None:
+            worker_ai.activity = parent_activity
+        try:
+            for item in gen:
+                while not stop.is_set():
+                    try:
+                        q.put((0, item), timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+                if stop.is_set():
+                    break
+        except BaseException as exc:
+            while not stop.is_set():
+                try:
+                    q.put((1, exc), timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
+        finally:
+            try:
+                gen.close()
+            except Exception:
+                pass
+            if worker_ai is not None and parent_activity is not None:
+                worker_ai.activity = None
+            try:
+                q.put((0, eof), timeout=0.1)
+            except queue.Full:
+                pass
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    try:
+        while True:
+            kind, val = q.get()
+            if kind == 1:
+                raise val
+            if val is eof:
+                break
+            yield val
+    finally:
+        stop.set()
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+        th.join(timeout=5.0)
+        if not th.is_alive():
+            try:
+                gen.close()
+            except ValueError:
+                pass
+
+
 class ShotReader:
     """Streams a shot's source frames and returns the frame for any source time:
     - optical-flow interpolation between source frames (Twixtor-like): real 60 fps from 24/30 fps footage and
@@ -10430,8 +10666,13 @@ class ShotReader:
 
     def __init__(self, path, dw, dh, start, span, fps):
         import collections
+        import inspect
         self.fps = fps
-        self.gen = ffmpeg_frames(path, dw, dh, start=start, dur=span + 0.4, pre_vf="setpts=PTS-STARTPTS", fps=fps)
+        raw_gen = ffmpeg_frames(path, dw, dh, start=start, dur=span + 0.4, pre_vf="setpts=PTS-STARTPTS", fps=fps)
+        if dw * dh >= 250000 and inspect.isgenerator(raw_gen):
+            self.gen = _prefetch_frames(raw_gen, maxsize=4)
+        else:
+            self.gen = raw_gen
         self.buf = collections.OrderedDict()
         self.idx = -1
         self.flow_key = None
@@ -10843,6 +11084,10 @@ def vhs_fx(img, i):
     return out
 
 
+_SHOT_COLOR_STAT_CACHE = {}
+_SHOT_COLOR_STAT_LOCK = threading.Lock()
+
+
 def shot_color_luts(plan, srcs, infos=None):
     """Colour matching between shots, using only the admitted picture area.
 
@@ -10851,33 +11096,86 @@ def shot_color_luts(plan, srcs, infos=None):
     near-black bars may survive the ordinary extreme-pixel exclusion.
     With no admitted crop, preserve the original sampling and treatment.
     """
-    stats = []
-    for p in plan:
+    use_cache = (ffmpeg_frames is _ORIG_FFMPEG_FRAMES)
+    stats = [None] * len(plan)
+    missing = []
+
+    def _box_for(p):
+        if infos is None:
+            return None
+        try:
+            box = tuple(float(v) for v in infos[p["src"]].get("box", (0., 0., 1., 1.)))
+            x0, y0, x1, y1 = box
+            if 0. <= x0 < x1 <= 1. and 0. <= y0 < y1 <= 1. and box != (0., 0., 1., 1.):
+                return box
+        except (TypeError, ValueError, KeyError, IndexError, AttributeError, OverflowError):
+            pass
+        return None
+
+    def _probe_one(idx, p, cache_key, box):
         try:
             fr = next(ffmpeg_frames(srcs[p["src"]], 96, 54, start=p["s"] + min(0.3, p["dur"] / 2), dur=0.2, fps=5), None)
         except Exception:
             fr = None
         if fr is None:
-            stats.append(None)
-            continue
-        if infos is not None:
-            try:
-                box = tuple(float(v) for v in infos[p["src"]].get("box", (0., 0., 1., 1.)))
-                x0,y0,x1,y1=box
-                if (0. <= x0 < x1 <= 1. and 0. <= y0 < y1 <= 1.
-                        and box != (0., 0., 1., 1.)):
-                    h,w=fr.shape[:2]
-                    left,top=math.ceil(x0*w),math.ceil(y0*h)
-                    right,bottom=math.floor(x1*w),math.floor(y1*h)
-                    if (right-left)*(bottom-top)>=64 and right>left and bottom>top:
-                        fr=fr[top:bottom,left:right]
-            except (TypeError,ValueError,KeyError,IndexError,AttributeError,OverflowError):
-                pass  # absent/malformed crop cannot justify excluding picture
+            return idx, None, cache_key
+        if box is not None:
+            x0, y0, x1, y1 = box
+            h, w = fr.shape[:2]
+            left, top = math.ceil(x0 * w), math.ceil(y0 * h)
+            right, bottom = math.floor(x1 * w), math.floor(y1 * h)
+            if (right - left) * (bottom - top) >= 64 and right > left and bottom > top:
+                fr = fr[top:bottom, left:right]
         f = fr.reshape(-1, 3).astype(np.float32)
         lumv = f.mean(1)
         keep = (lumv > 12) & (lumv < 245)                 # ignore pure black/white borders
         f = f[keep] if keep.sum() > 50 else f
-        stats.append((f.mean(0), float(f.mean(1).std())))
+        return idx, (f.mean(0), float(f.mean(1).std())), cache_key
+
+    for idx, p in enumerate(plan):
+        box = _box_for(p)
+        cache_key = None
+        if use_cache:
+            try:
+                sp = srcs[p["src"]]
+                st = os.stat(sp)
+                t_mid = round(float(p["s"]) + min(0.3, float(p["dur"]) / 2.0), 3)
+                cache_key = (str(sp), st.st_mtime_ns, st.st_size, t_mid, box)
+                with _SHOT_COLOR_STAT_LOCK:
+                    if cache_key in _SHOT_COLOR_STAT_CACHE:
+                        stats[idx] = _SHOT_COLOR_STAT_CACHE[cache_key]
+                        continue
+            except Exception:
+                cache_key = None
+        missing.append((idx, p, cache_key, box))
+
+    if len(missing) >= 4 and use_cache:
+        from concurrent.futures import ThreadPoolExecutor
+        parent_activity = getattr(globals().get("_WORKER_AI"), "activity", None)
+
+        def _worker(item):
+            worker_ai = globals().get("_WORKER_AI")
+            if worker_ai is not None and parent_activity is not None:
+                worker_ai.activity = parent_activity
+            try:
+                return _probe_one(*item)
+            finally:
+                if worker_ai is not None and parent_activity is not None:
+                    worker_ai.activity = None
+
+        with ThreadPoolExecutor(max_workers=min(6, len(missing))) as pool:
+            results = list(pool.map(_worker, missing))
+    else:
+        results = [_probe_one(*item) for item in missing]
+
+    for idx, val, cache_key in results:
+        stats[idx] = val
+        if cache_key is not None:
+            with _SHOT_COLOR_STAT_LOCK:
+                if len(_SHOT_COLOR_STAT_CACHE) >= 512:
+                    _SHOT_COLOR_STAT_CACHE.pop(next(iter(_SHOT_COLOR_STAT_CACHE)))
+                _SHOT_COLOR_STAT_CACHE[cache_key] = val
+
     ok = [x for x in stats if x is not None]
     if len(ok) < 2:
         return [None] * len(plan)
@@ -12143,6 +12441,19 @@ def master_audio(wd, audio_name):
     hits especially), so the ENCODED file is measured and the ceiling lowered until it is below -1 dBTP."""
     src = Path(wd) / audio_name
     out = Path(wd) / "audio_master.m4a"
+    meta_path = Path(wd) / "audio_master.meta.json"
+    sig = None
+    try:
+        if src.is_file():
+            with src.open("rb") as f_:
+                digest = hashlib.file_digest(f_, "sha256").hexdigest()
+            sig = {"audio_name": str(audio_name), "sha256": digest, "loudness": LOUDNESS,
+                   "pre": LOUD_PRE, "limit": LOUD_LIMIT}
+            if out.is_file() and out.stat().st_size > 0 and meta_path.is_file():
+                if json.loads(meta_path.read_text("utf-8")) == sig:
+                    return out.name
+    except Exception:
+        sig = None
     base = loud_chain(src)
     # the ending fades AFTER mastering: a fade before the compressor/limiter gets pumped back up and the music then
     # stops dead at the last frame
@@ -12163,6 +12474,11 @@ def master_audio(wd, audio_name):
             log(f"audio true peak: {tp} dBTP (limit {limit:.2f})")
             break
         limit *= 10 ** ((-1.2 - tp) / 20)
+    if sig is not None and out.is_file() and out.stat().st_size > 0:
+        try:
+            meta_path.write_text(json.dumps(sig), encoding="utf-8")
+        except Exception:
+            pass
     return out.name
 
 
@@ -12269,8 +12585,66 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
             log("FX processor init fallback:", ex_gpu)
             gpu_proc = None
     done = 0
+    _use_async_write = (type(proc.stdin).__module__ in ("io", "_io"))
+    _wq = queue.Queue(maxsize=4) if _use_async_write else None
+    _werr = [None]
+    _wstop = threading.Event()
+    _wthread = None
+    if _use_async_write:
+        def _pipe_writer():
+            try:
+                while not _wstop.is_set():
+                    try:
+                        chunk = _wq.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                    if chunk is None:
+                        break
+                    proc.stdin.write(chunk)
+            except BaseException as exc:
+                _werr[0] = exc
+        _wthread = threading.Thread(target=_pipe_writer, daemon=True)
+        _wthread.start()
+
+    def _write_frame(arr):
+        raw_bytes = np.ascontiguousarray(arr).tobytes()
+        if not _use_async_write:
+            proc.stdin.write(raw_bytes)
+            return
+        while True:
+            if _werr[0] is not None:
+                raise _werr[0]
+            try:
+                _wq.put(raw_bytes, timeout=0.05)
+                return
+            except queue.Full:
+                continue
+
+    def _finish_writer(ok=True):
+        if not _use_async_write or _wthread is None:
+            return
+        if ok:
+            while _werr[0] is None:
+                try:
+                    _wq.put(None, timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
+            _wthread.join(timeout=60.0)
+            if _werr[0] is not None:
+                raise _werr[0]
+        else:
+            _wstop.set()
+            while True:
+                try:
+                    _wq.get_nowait()
+                except queue.Empty:
+                    break
+            _wthread.join(timeout=5.0)
+
     try:
         last_frame = None
+        last_frame_tensor = None
         for pi, p in enumerate(plan):
             info = infos[p["src"]]
             n = counts[pi]
@@ -12372,7 +12746,7 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                     # ordinary frames. FFmpeg subtitles still overlay later.
                     if any(a <= done / FPS < b for a, b in breaks):
                         fr_ = (fr_.astype(np.float32) * .06).astype(np.uint8)
-                    proc.stdin.write(np.ascontiguousarray(fr_).tobytes())
+                    _write_frame(fr_)
                     done += 1
                 continue
             target_pixels=_factual_anchor_reader_pixels(srcs[p["src"]],factual_target,dw,dh) if factual and factual_target.get("source")==p["src"] else None
@@ -12531,19 +12905,25 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                         pass  # optional region review cannot prevent rendering
                 anchor_matrices=[] if anchor_transition else None
 
-                def warp(t):
-                    motion = camera(p, t, T, pi)
+                def warp_spec(t_):
+                    motion = camera(p, t_, T, pi)
                     if protect:
-                        return img,(1.,0.,0.,0.)
+                        return None, "replicate", motion
                     matrix = camera_transform(motion, fw, fh, cw0, ch0, cx, cy, p.get("face") and not fit)
                     if anchor_matrices is not None:
-                        anchor_matrices.append((t,matrix))
+                        anchor_matrices.append((t_, matrix))
                     _, dx, _, ang = motion
-                    border = cv2.BORDER_REFLECT if (ang or abs(dx) > 0.05) else cv2.BORDER_REPLICATE
+                    b_name = "reflect" if (ang or abs(dx) > 0.05) else "replicate"
+                    return matrix, b_name, motion
+
+                def warp(t_):
+                    matrix, b_name, motion = warp_spec(t_)
+                    if matrix is None:
+                        return img, motion
+                    border = cv2.BORDER_REFLECT if b_name == "reflect" else cv2.BORDER_REPLICATE
                     return cv2.warpAffine(img, matrix, (W, H),
                                           flags=cv2.INTER_LINEAR, borderMode=border), motion
 
-                out, c0 = warp(t)
                 # motion blur: when the virtual camera moves fast, average several sub-frame renders
                 c1 = camera(p, t + 0.5 / FPS, T, pi)
                 cm = camera(p, t - 0.5 / FPS, T, pi)
@@ -12553,14 +12933,24 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                 in_tr = (p.get("tin") in ("zoom", "whip", "spin") and t < tr_in) or \
                     (p.get("tout") in ("zoom", "whip", "spin") and t > T - tr_out)
                 if not protect and speed > 0.012:
+                    if anchor_matrices is not None:
+                        warp_spec(t)
                     # transitions: a long shutter (2.5 frames) -> the heavy radial / streak blur the reference edits
                     # have on a zoom-through or a whip (measured on 42 edits, v9.20); normal moves: 180 degrees
                     shut = 2.5 if in_tr else 0.5
                     k = int(clamp(speed * (160 if in_tr else 90), 3, 14 if in_tr else 9))
-                    acc = np.zeros((H, W, 3), np.float32)
-                    for j in range(k):
-                        acc += warp(t + (j / (k - 1) - 0.5) * shut / FPS)[0]
-                    out = (acc / k).astype(np.uint8)
+                    if gpu_proc is not None and gpu_proc.is_cuda:
+                        mats, bords = [], []
+                        for j in range(k):
+                            m_j, b_j, _ = warp_spec(t + (j / (k - 1) - 0.5) * shut / FPS)
+                            mats.append(m_j)
+                            bords.append(b_j)
+                        out = gpu_proc.warp_affine_blend(img, mats, (W, H), borders=bords)
+                    else:
+                        acc = np.zeros((H, W, 3), np.float32)
+                        for j in range(k):
+                            acc += warp(t + (j / (k - 1) - 0.5) * shut / FPS)[0]
+                        out = (acc / k).astype(np.uint8)
                     if in_tr:
                         # smooth the streaks: discrete sub-frames left visible copies ("stepped" ghosts); the
                         # references have one continuous streak (directional box blur / soft radial smear)
@@ -12572,7 +12962,13 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                             if kl_ >= 3:
                                 out = cv2.blur(out, (kl_, max(1, kl_ // 12)))
                         elif e_ > 0.15:
-                            out = cv2.GaussianBlur(out, (0, 0), e_ ** 1.5 * 5.0 * W / 1920)
+                            sig_tr = e_ ** 1.5 * 5.0 * W / 1920
+                            if gpu_proc is not None and gpu_proc.is_cuda:
+                                out = gpu_proc.gaussian_blur(out, sig_tr)
+                            else:
+                                out = cv2.GaussianBlur(out, (0, 0), sig_tr)
+                else:
+                    out, _ = warp(t)
                 anchor_erasure=(_anchor_transition_geometry(p,pi,T,img,fw,fh,cw0,ch0,cx,cy,
                     anchor_transition,anchor_matrices) if anchor_transition else None)
                 if p["_reveal"] and not in_tr:
@@ -12633,12 +13029,42 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                     ch_ = float(np.sqrt((lab_[..., 1].astype(np.float32) - 128) ** 2 +
                                         (lab_[..., 2].astype(np.float32) - 128) ** 2).mean())
                     p["_satk"] = min(1.0, 30.0 / ch_) if ch_ > 30 else 1.0
-                if p.get("_satk", 1.0) < 0.98:
+                _satk = float(p.get("_satk", 1.0))
+                # Check if color_guard and/or add_glow can fuse into the single CUDA process_frame_chain pass
+                _can_fuse_gpu = bool(gpu_proc is not None and gpu_proc.is_cuda and not p.get("tmpl") and style.get("looks", True))
+                _has_pre_glow_fx = bool(
+                    p.get("dutch") or foreground is not None
+                    or any(h[1] == "exposure" for h in active)
+                    or (p.get("tin") in ("zoom", "whip", "blur", "dip", "flash") and t < max(tr_in, 0.12))
+                    or (p.get("tout") in ("zoom", "whip", "blur", "dip") and t > T - max(tr_out, 0.12))
+                )
+                _has_post_glow_fx = bool(
+                    style.get("glints") or style.get("vhs")
+                    or (p.get("tin") == "turb" and t < TR) or (p.get("tout") == "turb" and t > T - TR)
+                    or (p.get("flash") and t < 0.24)
+                    or any(h[1] in ("glitch", "black", "strobe") for h in active)
+                    or (p.get("rgb") and t < 0.22)
+                    or (pfx is not None and (p.get("aura") or p.get("pop") or p.get("eyes") or p.get("doodle")))
+                    or p.get("fx3d") or p.get("censor") or p.get("echo")
+                )
+                _fuse_glow = _can_fuse_gpu and not _has_post_glow_fx
+                _fuse_satk = _fuse_glow and not _has_pre_glow_fx
+                _fused_satk = 1.0
+                _fused_glow = 0.0
+                if _satk < 0.98:
                     # a neon / over-graded source (mean chroma above ~30) is brought back to a professional level;
                     # lightness and hue are untouched, so the creative grade stays
-                    lab_ = cv2.cvtColor(out, cv2.COLOR_BGR2LAB).astype(np.float32)
-                    lab_[..., 1:] = (lab_[..., 1:] - 128.0) * p["_satk"] + 128.0
-                    out = cv2.cvtColor(np.clip(lab_, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+                    if _fuse_satk:
+                        _fused_satk = _satk
+                    elif gpu_proc is not None:
+                        out = gpu_proc.scale_lab_chroma(out, _satk)
+                    else:
+                        _ab_lut = np.clip(np.rint((np.arange(256, dtype=np.float32) - 128.0) * _satk + 128.0), 0, 255).astype(np.uint8)
+                        _s_lut = np.zeros((1, 256, 3), dtype=np.uint8)
+                        _s_lut[0, :, 0] = np.arange(256, dtype=np.uint8)
+                        _s_lut[0, :, 1] = _ab_lut
+                        _s_lut[0, :, 2] = _ab_lut
+                        out = cv2.cvtColor(cv2.LUT(cv2.cvtColor(out, cv2.COLOR_BGR2LAB), _s_lut), cv2.COLOR_LAB2BGR)
                 if p.get("dutch"):
                     out = fx_dutch(out, t, T, 7.0, pi)
                 if foreground is not None:
@@ -12677,7 +13103,10 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                     a_ = p.get("flash_mix", 0.8) * (1 - t / 0.12) ** 1.6
                     out = cv2.addWeighted(out, 1 - a_, white, a_, 0)
                     g += 1.0 * (1 - t / 0.12)
-                out = add_glow(out, g, processor=gpu_proc)
+                if _fuse_glow:
+                    _fused_glow = g
+                else:
+                    out = add_glow(out, g, processor=gpu_proc)
                 if style.get("glints"):
                     out = star_glints(out, style["glints"])
                 if style.get("vhs"):
@@ -12791,9 +13220,18 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                             tr_prog = clamp(t / max(1e-3, tr_dur), 0.0, 1.0)
                         else:
                             tr_active = False
-                    if cam_kw or (isinstance(c_params, dict) and c_params) or (grade_look and grade_look != "neutral") or tr_active:
+                    if (_fused_satk < 0.98 or _fused_glow > 0.01 or cam_kw
+                            or (isinstance(c_params, dict) and c_params)
+                            or (grade_look and grade_look != "neutral") or tr_active):
+                        if tr_active and tr_kind != "flow_dissolve" and gpu_proc is not None and gpu_proc.is_cuda:
+                            if last_frame_tensor is None and last_frame is not None:
+                                last_frame_tensor = gpu_proc.to_tensor(last_frame)
+                        else:
+                            last_frame_tensor = None
                         out = fx_engine.process_frame_chain(
                             out, t=t, duration=max(0.05, T),
+                            lab_chroma_scale=_fused_satk,
+                            glow_strength=_fused_glow,
                             camera_kw=cam_kw,
                             color_params=(c_params if isinstance(c_params, dict) and c_params else None),
                             grade_look=(grade_look if grade_look in fx_engine.COLOR_GRADES else None),
@@ -12801,11 +13239,14 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                             no_glow=bool(style.get("no_glow")),
                             no_flash=bool(style.get("no_flash")),
                             prev_frame=(last_frame if tr_active else None),
+                            prev_tensor=(last_frame_tensor if tr_active else None),
                             transition_kind=(tr_kind if tr_active else None),
                             transition_progress=tr_prog,
                             seed=pi * 1009 + i,
                             processor=gpu_proc,
                         )
+                    elif last_frame_tensor is not None:
+                        last_frame_tensor = None
                     # Safe-margin kinetic typography (behind subject when foreground mask exists)
                     kt = p.get("kinetic_title")
                     if isinstance(kt, dict) and kt.get("text"):
@@ -12827,6 +13268,7 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                                 out = _draw_kt(out)
                 if i == n - 1:
                     last_frame = out.copy()
+                    last_frame_tensor = None
                 if tfx is not None:
                     # Only inspect a continuing word at the first actual writer
                     # frame of a plain source-discontinuous join, never an
@@ -12879,7 +13321,7 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                         pass  # optional evidence must not prevent rendering
                 if os.environ.get("EDITOR_DBG_SAT") and i == n // 2:
                     log(f"DBG write shot {pi} t {gt:.2f} sat {cv2.cvtColor(cv2.resize(out, (160, 90)), cv2.COLOR_BGR2HSV)[..., 1].mean():.0f} k {p.get('_satk')}")
-                proc.stdin.write(np.ascontiguousarray(out).tobytes())
+                _write_frame(out)
                 if p.get("story_target") and reader.sample_time is not None:
                     director.observe_rendered_anchor(p,float(p["s"])+reader.sample_time,done,FPS,sfps,
                                                        erased_by=erased_anchor_by,erasure_geometry=anchor_erasure,
@@ -12891,6 +13333,8 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
             target_pixels=None
             if foreground is not None:
                 p["layer_review"]=foreground.report()
+        last_frame_tensor = None
+        _finish_writer(ok=True)
         proc.stdin.close()
         proc.wait()
         style["_render_qc"] = {"log": qc_log, "held": held}
@@ -12907,11 +13351,14 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
             log(f"censor blocks: face found on {censor_stat[1]}/{censor_stat[0]} frames"
                 + ("" if censor_stat[1] else " (no face model: censor skipped)"))
     except (BrokenPipeError, OSError):
+        _finish_writer(ok=False)
         proc.wait()
     except BaseException:
+        _finish_writer(ok=False)
         proc.kill()
         raise
     finally:
+        last_frame_tensor = None
         errlog.close()
     if proc.returncode != 0 or not Path(out_path).exists():
         err = (wd / "ffmpeg_render.log").read_text("utf-8", "replace")[-1500:]

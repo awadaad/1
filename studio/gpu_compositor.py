@@ -379,23 +379,25 @@ class GPUFrameProcessor:
         """Convert `(H,W,3)` or `(N,H,W,3)` uint8 BGR array to `(N,3,H,W)` float32 tensor in `[0,1]`."""
         if self._torch is None:
             raise RuntimeError("PyTorch is not installed")
-        if isinstance(frames, self._torch.Tensor):
-            t = frames
-            if t.ndim == 3:
-                t = t.unsqueeze(0)
-            target_dev = self.device if self.device is not None else self._torch.device("cpu")
-            return t.to(device=target_dev, dtype=self._torch.float32)
-        batch, _ = _validate_bgr_input(frames)
-        t = self._torch.from_numpy(np.ascontiguousarray(batch))
-        if self.is_cuda:
-            t = t.to(device=self.device, non_blocking=True)
-        return t.permute(0, 3, 1, 2).to(dtype=self._torch.float32).mul_(1.0 / 255.0)
+        with self._torch.no_grad():
+            if isinstance(frames, self._torch.Tensor):
+                t = frames
+                if t.ndim == 3:
+                    t = t.unsqueeze(0)
+                target_dev = self.device if self.device is not None else self._torch.device("cpu")
+                return t.to(device=target_dev, dtype=self._torch.float32)
+            batch, _ = _validate_bgr_input(frames)
+            t = self._torch.from_numpy(np.ascontiguousarray(batch))
+            if self.is_cuda:
+                t = t.to(device=self.device, non_blocking=True)
+            return t.permute(0, 3, 1, 2).to(dtype=self._torch.float32).mul_(1.0 / 255.0)
 
     def from_tensor(self, tensor, *, single: bool = True) -> np.ndarray:
         """Convert `(N,3,H,W)` float32 tensor in `[0,1]` back to uint8 BGR numpy array."""
-        t = tensor.detach().clamp(0.0, 1.0).mul(255.0).round().to(dtype=self._torch.uint8)
-        arr = t.permute(0, 2, 3, 1).cpu().numpy()
-        return arr[0] if (single and arr.shape[0] == 1) else arr
+        with self._torch.no_grad():
+            t = tensor.detach().clamp(0.0, 1.0).mul(255.0).round().to(dtype=self._torch.uint8)
+            arr = t.permute(0, 2, 3, 1).contiguous().cpu().numpy()
+            return arr[0] if (single and arr.shape[0] == 1) else arr
 
     def _is_tensor(self, x) -> bool:
         return self._torch is not None and isinstance(x, self._torch.Tensor)
@@ -426,9 +428,10 @@ class GPUFrameProcessor:
         w, h = int(size[0]), int(size[1])
         if t.shape[-2] == h and t.shape[-1] == w:
             return t
-        m = "bicubic" if mode == "bicubic" else "bilinear"
-        antialias = (w < t.shape[-1] or h < t.shape[-2])
-        return self._F.interpolate(t, size=(h, w), mode=m, align_corners=False, antialias=antialias).clamp(0.0, 1.0)
+        with self._torch.no_grad():
+            m = "bicubic" if mode == "bicubic" else "bilinear"
+            antialias = (w < t.shape[-1] or h < t.shape[-2])
+            return self._F.interpolate(t, size=(h, w), mode=m, align_corners=False, antialias=antialias).clamp(0.0, 1.0)
 
     def crop_and_resize(self, frame, box_xyxy: tuple[float, float, float, float], size: tuple[int, int]):
         """Crop `(x0, y0, x1, y1)` (normalized `[0,1]` if all <= 1.0 else pixels) and resize to `(w, h)`."""
@@ -478,11 +481,63 @@ class GPUFrameProcessor:
     def _warp_affine_tensor(self, t, M: np.ndarray, size: tuple[int, int], border: str = "reflect"):
         w, h = int(size[0]), int(size[1])
         sh, sw = int(t.shape[-2]), int(t.shape[-1])
-        theta_np = _affine_to_theta(M, (sw, sh), (w, h))
-        theta = self._torch.from_numpy(theta_np).to(device=t.device, dtype=t.dtype).unsqueeze(0).expand(t.shape[0], -1, -1)
-        grid = self._F.affine_grid(theta, (t.shape[0], t.shape[1], h, w), align_corners=True)
-        pmode = {"reflect": "reflection", "replicate": "border", "constant": "zeros"}.get(border, "reflection")
-        return self._F.grid_sample(t, grid, mode="bilinear", padding_mode=pmode, align_corners=True)
+        with self._torch.no_grad():
+            theta_np = _affine_to_theta(M, (sw, sh), (w, h))
+            theta = self._torch.from_numpy(theta_np).to(device=t.device, dtype=t.dtype).unsqueeze(0).expand(t.shape[0], -1, -1)
+            grid = self._F.affine_grid(theta, (t.shape[0], t.shape[1], h, w), align_corners=True)
+            pmode = {"reflect": "reflection", "replicate": "border", "constant": "zeros"}.get(border, "reflection")
+            return self._F.grid_sample(t, grid, mode="bilinear", padding_mode=pmode, align_corners=True)
+
+    def _base_norm_grid(self, h: int, w: int, device, dtype):
+        key = ("base_norm_grid", int(h), int(w), str(device), str(dtype))
+        bg = self._grid_cache.get(key)
+        if bg is None:
+            torch = self._torch
+            gx = torch.linspace(-1.0, 1.0, w, device=device, dtype=dtype).view(1, 1, w).expand(1, h, w)
+            gy = torch.linspace(-1.0, 1.0, h, device=device, dtype=dtype).view(1, h, 1).expand(1, h, w)
+            bg = torch.stack([gx, gy], dim=-1).contiguous()
+            self._bounded_cache_set(self._grid_cache, key, bg)
+        return bg
+
+    def warp_affine_blend(self, frame, matrices_2x3: list[np.ndarray], size: tuple[int, int], borders: list[str] | None = None):
+        """Upload once and average multiple affine warps (camera motion blur) on CUDA or CPU."""
+        w, h = int(size[0]), int(size[1])
+        k = len(matrices_2x3)
+        if k == 0:
+            return frame
+        if k == 1:
+            b0 = borders[0] if borders else "reflect"
+            return self.warp_affine(frame, matrices_2x3[0], (w, h), border=b0)
+        b_list = list(borders) if borders else ["reflect"] * k
+        if not self.is_cuda and not self._is_tensor(frame):
+            bmap = {"reflect": cv2.BORDER_REFLECT_101, "replicate": cv2.BORDER_REPLICATE, "constant": cv2.BORDER_CONSTANT}
+            acc = np.zeros((h, w, 3), dtype=np.float32)
+            for M, b_ in zip(matrices_2x3, b_list):
+                acc += cv2.warpAffine(frame, np.asarray(M, dtype=np.float32), (w, h),
+                                      flags=cv2.INTER_LINEAR, borderMode=bmap.get(b_, cv2.BORDER_REFLECT_101))
+            return np.clip(acc / k, 0, 255).astype(np.uint8)
+        with self._torch.no_grad():
+            is_t = self._is_tensor(frame)
+            t = frame if is_t else self.to_tensor(frame)
+            sh, sw = int(t.shape[-2]), int(t.shape[-1])
+            pmap = {"reflect": "reflection", "replicate": "border", "constant": "zeros"}
+            thetas_np = np.stack([_affine_to_theta(M, (sw, sh), (w, h)) for M in matrices_2x3], axis=0)
+            thetas_t = self._torch.from_numpy(thetas_np).to(device=t.device, dtype=t.dtype)
+            acc = self._torch.zeros((t.shape[0], t.shape[1], h, w), device=t.device, dtype=t.dtype)
+            inv_k = 1.0 / k
+            for idx in range(k):
+                th = thetas_t[idx:idx + 1]
+                if t.shape[0] > 1:
+                    th = th.expand(t.shape[0], -1, -1)
+                grid = self._F.affine_grid(th, (t.shape[0], t.shape[1], h, w), align_corners=True)
+                acc.add_(
+                    self._F.grid_sample(
+                        t, grid, mode="bilinear",
+                        padding_mode=pmap.get(b_list[idx], "reflection"), align_corners=True,
+                    ),
+                    alpha=inv_k,
+                )
+            return acc if is_t else self.from_tensor(acc, single=True)
 
     def gaussian_blur(self, frame, sigma: float, ksize: int | None = None):
         """Fast separable Gaussian blur on CUDA or CPU."""
@@ -650,19 +705,33 @@ class GPUFrameProcessor:
         return np.clip(np.rint(acc / wsum), 0, 255).astype(np.uint8)
 
     def _radial_zoom_blur_tensor(self, t, strength: float, center: tuple[float, float], samples: int):
-        h, w = int(t.shape[-2]), int(t.shape[-1])
-        cx_px, cy_px = center[0] * (w - 1), center[1] * (h - 1)
-        acc = self._torch.zeros_like(t)
-        wsum = 0.0
-        for i in range(samples):
-            frac = i / max(1, samples - 1)
-            scale = 1.0 + strength * frac
-            wt = 0.5 * (1.0 + math.cos(math.pi * frac * 0.88))
-            M = np.array([[scale, 0.0, cx_px * (1.0 - scale)],
-                          [0.0, scale, cy_px * (1.0 - scale)]], dtype=np.float32)
-            acc = acc + self._warp_affine_tensor(t, M, (w, h), border="reflect") * wt
-            wsum += wt
-        return acc / wsum
+        torch = self._torch
+        with torch.no_grad():
+            h, w = int(t.shape[-2]), int(t.shape[-1])
+            cx_n = 2.0 * float(center[0]) - 1.0
+            cy_n = 2.0 * float(center[1]) - 1.0
+            centered = (abs(cx_n) < 1e-6 and abs(cy_n) < 1e-6)
+            bg = self._base_norm_grid(h, w, t.device, t.dtype)
+            g_buf = torch.empty_like(bg)
+            acc = torch.zeros_like(t)
+            fracs = np.linspace(0.0, 1.0, samples, dtype=np.float32)
+            inv_scales = 1.0 / (1.0 + float(strength) * fracs)
+            wts = 0.5 * (1.0 + np.cos(np.pi * fracs * 0.88))
+            wts = wts / float(wts.sum())
+            n_batch = int(t.shape[0])
+            for inv_s_val, wt_val in zip(inv_scales, wts):
+                inv_s = float(inv_s_val)
+                torch.mul(bg, inv_s, out=g_buf)
+                if not centered:
+                    one_minus = 1.0 - inv_s
+                    g_buf[..., 0].add_(cx_n * one_minus)
+                    g_buf[..., 1].add_(cy_n * one_minus)
+                grid = g_buf if n_batch == 1 else g_buf.expand(n_batch, -1, -1, -1)
+                acc.add_(
+                    self._F.grid_sample(t, grid, mode="bilinear", padding_mode="reflection", align_corners=True),
+                    alpha=float(wt_val),
+                )
+            return acc
 
     def chromatic_aberration(self, frame, strength: float, center: tuple[float, float] = (0.5, 0.5)):
         """Subtle radial edge-weighted RGB channel shift (B inward, R outward, G anchored)."""
@@ -695,16 +764,130 @@ class GPUFrameProcessor:
         return np.stack([b_ch, img[:, :, 1], r_ch], axis=-1)
 
     def _chroma_tensor(self, t, strength: float, center: tuple[float, float]):
-        h, w = int(t.shape[-2]), int(t.shape[-1])
-        cx_px, cy_px = center[0] * (w - 1), center[1] * (h - 1)
-        sr = 1.0 + strength
-        sb = 1.0 / (1.0 + strength)
-        Mr = np.array([[sr, 0.0, cx_px * (1.0 - sr)], [0.0, sr, cy_px * (1.0 - sr)]], dtype=np.float32)
-        Mb = np.array([[sb, 0.0, cx_px * (1.0 - sb)], [0.0, sb, cy_px * (1.0 - sb)]], dtype=np.float32)
-        b_ch = self._warp_affine_tensor(t[:, 0:1], Mb, (w, h), border="replicate")
-        g_ch = t[:, 1:2]
-        r_ch = self._warp_affine_tensor(t[:, 2:3], Mr, (w, h), border="replicate")
-        return self._torch.cat([b_ch, g_ch, r_ch], dim=1)
+        torch = self._torch
+        with torch.no_grad():
+            h, w = int(t.shape[-2]), int(t.shape[-1])
+            cx_n = 2.0 * float(center[0]) - 1.0
+            cy_n = 2.0 * float(center[1]) - 1.0
+            inv_sr = 1.0 / (1.0 + float(strength))
+            inv_sb = 1.0 + float(strength)
+            key = ("chr_th", round(float(strength), 5), round(cx_n, 4), round(cy_n, 4), str(t.device))
+            thetas_t = self._grid_cache.get(key)
+            if thetas_t is None:
+                th_np = np.array([
+                    [[inv_sb, 0.0, cx_n * (1.0 - inv_sb)], [0.0, inv_sb, cy_n * (1.0 - inv_sb)]],
+                    [[inv_sr, 0.0, cx_n * (1.0 - inv_sr)], [0.0, inv_sr, cy_n * (1.0 - inv_sr)]],
+                ], dtype=np.float32)
+                thetas_t = torch.from_numpy(th_np).to(device=t.device, dtype=t.dtype)
+                self._bounded_cache_set(self._grid_cache, key, thetas_t)
+            if t.shape[0] == 1:
+                br = torch.cat([t[:, 0:1], t[:, 2:3]], dim=0)
+                grid = self._F.affine_grid(thetas_t, (2, 1, h, w), align_corners=True)
+                warped = self._F.grid_sample(br, grid, mode="bilinear", padding_mode="border", align_corners=True)
+                return torch.cat([warped[0:1], t[:, 1:2], warped[1:2]], dim=1)
+            gb = self._F.affine_grid(thetas_t[0:1].expand(t.shape[0], -1, -1), (t.shape[0], 1, h, w), align_corners=True)
+            gr = self._F.affine_grid(thetas_t[1:2].expand(t.shape[0], -1, -1), (t.shape[0], 1, h, w), align_corners=True)
+            b_ch = self._F.grid_sample(t[:, 0:1], gb, mode="bilinear", padding_mode="border", align_corners=True)
+            r_ch = self._F.grid_sample(t[:, 2:3], gr, mode="bilinear", padding_mode="border", align_corners=True)
+            return torch.cat([b_ch, t[:, 1:2], r_ch], dim=1)
+
+    def add_glow_tensor(self, t, strength: float):
+        """Fused 3-radius linear-light bloom directly on `(N, 3, H, W)` float32 tensor in `[0, 1]`."""
+        s = float(strength)
+        if s <= 0.01:
+            return t
+        torch = self._torch
+        F = self._F
+        with torch.no_grad():
+            dev_key = ("glow_k", str(t.device))
+            kernels = self._kernel_cache.get(dev_key)
+            if kernels is None:
+                kernels = []
+                for sigma in (2.5, 8.0, 22.0):
+                    r = max(1, int(round(sigma * 3.0)))
+                    x = torch.arange(-r, r + 1, device=t.device, dtype=torch.float32)
+                    k = torch.exp(-(x * x) / (2.0 * sigma * sigma))
+                    k = k / k.sum()
+                    kernels.append((
+                        r,
+                        k.view(1, 1, 1, -1).expand(3, 1, 1, -1).contiguous(),
+                        k.view(1, 1, -1, 1).expand(3, 1, -1, 1).contiguous(),
+                    ))
+                self._bounded_cache_set(self._kernel_cache, dev_key, kernels)
+            h, w = int(t.shape[-2]), int(t.shape[-1])
+            sh_, sw_ = max(8, h // 4), max(8, w // 4)
+            base = t.clamp(0.0, 1.0).pow(2.2)
+            small = F.interpolate(base, size=(sh_, sw_), mode="area")
+            lum = small[:, 0] * 0.0722 + small[:, 1] * 0.7152 + small[:, 2] * 0.2126
+            thr = torch.clamp(torch.quantile(lum.reshape(t.shape[0], -1), 0.96, dim=1), min=0.32).view(t.shape[0], 1, 1)
+            knee = 0.5 * thr
+            x = torch.clamp((lum - (thr - knee)) / (2.0 * knee), 0.0, 1.0)
+            wgt = torch.where(lum > thr + knee, torch.ones_like(x), x * x).unsqueeze(1)
+            bright = small * wgt
+            bloom = None
+            for (r, kh, kv), wt in zip(kernels, (0.45, 0.35, 0.30)):
+                pm = "reflect" if (r < sw_ and r < sh_) else "replicate"
+                t_ = F.conv2d(F.pad(bright, (r, r, 0, 0), mode=pm), kh, groups=3)
+                t_ = F.conv2d(F.pad(t_, (0, 0, r, r), mode=pm), kv, groups=3)
+                bloom = t_ * wt if bloom is None else bloom + t_ * wt
+            bloom = F.interpolate(bloom, size=(h, w), mode="bilinear", align_corners=False).mul_(s * 2.1).clamp_(0.0, 1.0)
+            out = 1.0 - (1.0 - base) * (1.0 - bloom)
+            return out.clamp_(0.0, 1.0).pow_(1.0 / 2.2)
+
+    def scale_lab_chroma(self, frame, scale: float):
+        """Perceptual CIE L*a*b* chroma scaling (leaves L* and hue intact) on CUDA or fast CPU LUT."""
+        s = float(max(0.0, min(1.5, scale)))
+        if abs(s - 1.0) < 1e-3:
+            return frame if self._is_tensor(frame) else np.asarray(frame)
+        if self._is_tensor(frame):
+            return self._scale_lab_chroma_tensor(frame, s)
+        batch, single = _validate_bgr_input(frame)
+        if self.is_cuda:
+            t = self.to_tensor(batch)
+            out = self._scale_lab_chroma_tensor(t, s)
+            return self.from_tensor(out, single=single)
+        lut_key = ("lab_sat_lut", round(s, 4))
+        lut = self._kernel_cache.get(lut_key)
+        if lut is None:
+            ab = np.clip(np.rint((np.arange(256, dtype=np.float32) - 128.0) * s + 128.0), 0, 255).astype(np.uint8)
+            lut = np.zeros((1, 256, 3), dtype=np.uint8)
+            lut[0, :, 0] = np.arange(256, dtype=np.uint8)
+            lut[0, :, 1] = ab
+            lut[0, :, 2] = ab
+            self._bounded_cache_set(self._kernel_cache, lut_key, lut)
+        res = [cv2.cvtColor(cv2.LUT(cv2.cvtColor(f, cv2.COLOR_BGR2LAB), lut), cv2.COLOR_LAB2BGR) for f in batch]
+        return res[0] if single else np.stack(res, axis=0)
+
+    def _scale_lab_chroma_tensor(self, t, scale: float):
+        """Exact D65 sRGB <-> CIE L*a*b* chroma scaling in float32 on CUDA (~0.5ms at 1080p)."""
+        torch = self._torch
+        with torch.no_grad():
+            c = t.clamp(0.0, 1.0)
+            # BGR channels -> linear RGB (standard piecewise sRGB transfer)
+            lin = torch.where(c <= 0.04045, c * (1.0 / 12.92), ((c + 0.055) * (1.0 / 1.055)).clamp(min=1e-7).pow(2.4))
+            b, g, r = lin[:, 0:1], lin[:, 1:2], lin[:, 2:3]
+            # D65 normalized XYZ (OpenCV white point: Xn=0.950456, Yn=1.0, Zn=1.088754)
+            x = (0.412453 * r + 0.357580 * g + 0.180423 * b) * (1.0 / 0.950456)
+            y = 0.212671 * r + 0.715160 * g + 0.072169 * b
+            z = (0.019334 * r + 0.119193 * g + 0.950227 * b) * (1.0 / 1.088754)
+            eps = 0.008856
+            off = 16.0 / 116.0
+            fx = torch.where(x > eps, x.clamp(min=1e-7).pow(1.0 / 3.0), 7.787 * x + off)
+            fy = torch.where(y > eps, y.clamp(min=1e-7).pow(1.0 / 3.0), 7.787 * y + off)
+            fz = torch.where(z > eps, z.clamp(min=1e-7).pow(1.0 / 3.0), 7.787 * z + off)
+            # Scale a* = 500*(fx - fy), b* = 200*(fy - fz) -> fx' = fy + s*(fx - fy), fz' = fy + s*(fz - fy)
+            fx2 = fy + float(scale) * (fx - fy)
+            fz2 = fy + float(scale) * (fz - fy)
+            delta = 0.20689655
+            inv_7787 = 1.0 / 7.787
+            x2 = torch.where(fx2 > delta, fx2.pow(3), (fx2 - off) * inv_7787) * 0.950456
+            z2 = torch.where(fz2 > delta, fz2.pow(3), (fz2 - off) * inv_7787) * 1.088754
+            r2 = (3.240479 * x2 - 1.537150 * y - 0.498535 * z2).clamp(0.0, 1.0)
+            g2 = (-0.969256 * x2 + 1.875992 * y + 0.041556 * z2).clamp(0.0, 1.0)
+            b2 = (0.055648 * x2 - 0.204043 * y + 1.057311 * z2).clamp(0.0, 1.0)
+            lin2 = torch.cat([b2, g2, r2], dim=1)
+            out = torch.where(lin2 <= 0.0031308, lin2 * 12.92, 1.055 * lin2.clamp(min=1e-7).pow(1.0 / 2.4) - 0.055)
+            return out.clamp_(0.0, 1.0)
 
     def blend(self, frame_a, frame_b, alpha):
         """Weighted blend `a * (1 - alpha) + b * alpha` supporting scalar or spatial mask."""
@@ -908,68 +1091,81 @@ class GPUFrameProcessor:
         vignette_strength, grain_strength, strength, seed,
     ):
         torch = self._torch
-        h, w = int(t.shape[-2]), int(t.shape[-1])
-        orig = t
-        x = t.clone()
-        if abs(gamma - 1.0) > 1e-4:
-            x = x.clamp(1e-6, 1.0).pow(gamma)
-        if abs(contrast) > 1e-4:
-            x = x + contrast * x * (1.0 - x) * (2.0 * x - 1.0)
-        if highlight_rolloff > 1e-4:
-            sh = 0.78
-            over = (x - sh).clamp(min=0.0)
-            span = 1.0 - sh
-            compressed = sh + span * (over / (over + span * (1.0 + highlight_rolloff * 0.6))) * (1.0 + highlight_rolloff * 0.35)
-            x = torch.where(x > sh, torch.minimum(x, compressed), x)
-        luma = 0.0722 * x[:, 0:1] + 0.7152 * x[:, 1:2] + 0.2126 * x[:, 2:3]
-        if bw:
-            x = luma.expand_as(x).clone()
-        elif abs(saturation - 1.0) > 1e-4:
-            x = luma + saturation * (x - luma)
-        if any(abs(v) > 1e-4 for v in (*shadows_bgr, *midtones_bgr, *highlights_bgr)):
-            w_sh = (1.0 - luma).pow(2)
-            w_hi = luma.pow(2)
-            w_mid = (1.0 - w_sh - w_hi).clamp(0.0, 1.0)
-            sb = torch.tensor(shadows_bgr, device=t.device, dtype=t.dtype).view(1, 3, 1, 1)
-            mb = torch.tensor(midtones_bgr, device=t.device, dtype=t.dtype).view(1, 3, 1, 1)
-            hb = torch.tensor(highlights_bgr, device=t.device, dtype=t.dtype).view(1, 3, 1, 1)
-            x = x + w_sh * sb + w_mid * mb + w_hi * hb
-        if abs(shadow_lift) > 1e-4:
-            x = shadow_lift + (1.0 - shadow_lift) * x
-        x = x.clamp(0.0, 1.0)
-
-        if halation_strength > 1e-4:
-            luma_orig = 0.0722 * orig[:, 0:1] + 0.7152 * orig[:, 1:2] + 0.2126 * orig[:, 2:3]
-            luma2 = torch.maximum(luma_orig, 0.0722 * x[:, 0:1] + 0.7152 * x[:, 1:2] + 0.2126 * x[:, 2:3])
-            peak = ((luma2 - halation_threshold) / max(1e-4, 1.0 - halation_threshold)).clamp(0.0, 1.0).pow(1.4)
-            tint = torch.tensor(halation_tint_bgr, device=t.device, dtype=t.dtype).view(1, 3, 1, 1)
-            src_rgb = luma2.expand_as(x) if bw else torch.maximum(x, orig)
-            glow_src = src_rgb * peak * tint
-            radius = max(3.5, halation_radius * max(0.35, min(h, w) / 720.0))
-            if radius >= 6.0 and min(h, w) >= 64:
-                ds = max(2, min(4, int(radius // 3)))
-                sm = self._resize_tensor(glow_src, (max(8, w // ds), max(8, h // ds)))
-                sm = self._gaussian_blur_tensor(sm, radius / ds)
-                halo = self._resize_tensor(sm, (w, h))
+        with torch.no_grad():
+            h, w = int(t.shape[-2]), int(t.shape[-1])
+            orig = t
+            if abs(gamma - 1.0) > 1e-4:
+                x = t.clamp(1e-6, 1.0).pow(gamma)
             else:
-                halo = self._gaussian_blur_tensor(glow_src, radius)
-            halo = (halo * halation_strength).clamp(0.0, 0.85)
-            x = 1.0 - (1.0 - x) * (1.0 - halo)
+                x = t.clone()
+            if abs(contrast) > 1e-4:
+                x = x + contrast * x * (1.0 - x) * (2.0 * x - 1.0)
+            if highlight_rolloff > 1e-4:
+                sh = 0.78
+                over = (x - sh).clamp(min=0.0)
+                span = 1.0 - sh
+                compressed = sh + span * (over / (over + span * (1.0 + highlight_rolloff * 0.6))) * (1.0 + highlight_rolloff * 0.35)
+                x = torch.where(x > sh, torch.minimum(x, compressed), x)
+            luma = 0.0722 * x[:, 0:1] + 0.7152 * x[:, 1:2] + 0.2126 * x[:, 2:3]
+            if bw:
+                x = luma.expand_as(x).clone()
+            elif abs(saturation - 1.0) > 1e-4:
+                x = luma + saturation * (x - luma)
+            if any(abs(v) > 1e-4 for v in (*shadows_bgr, *midtones_bgr, *highlights_bgr)):
+                w_sh = (1.0 - luma).pow(2)
+                w_hi = luma.pow(2)
+                w_mid = (1.0 - w_sh - w_hi).clamp(0.0, 1.0)
+                ckey = ("grade_bgr", shadows_bgr, midtones_bgr, highlights_bgr, str(t.device))
+                ctrip = self._kernel_cache.get(ckey)
+                if ctrip is None:
+                    ctrip = (
+                        torch.tensor(shadows_bgr, device=t.device, dtype=t.dtype).view(1, 3, 1, 1),
+                        torch.tensor(midtones_bgr, device=t.device, dtype=t.dtype).view(1, 3, 1, 1),
+                        torch.tensor(highlights_bgr, device=t.device, dtype=t.dtype).view(1, 3, 1, 1),
+                    )
+                    self._bounded_cache_set(self._kernel_cache, ckey, ctrip)
+                sb, mb, hb = ctrip
+                x = x + w_sh * sb + w_mid * mb + w_hi * hb
+            if abs(shadow_lift) > 1e-4:
+                x = shadow_lift + (1.0 - shadow_lift) * x
+            x = x.clamp(0.0, 1.0)
 
-        if vignette_strength > 1e-4:
-            x = x * self._vignette_mask_tensor(h, w, vignette_strength, t.device)
+            if halation_strength > 1e-4:
+                luma_orig = 0.0722 * orig[:, 0:1] + 0.7152 * orig[:, 1:2] + 0.2126 * orig[:, 2:3]
+                luma2 = torch.maximum(luma_orig, 0.0722 * x[:, 0:1] + 0.7152 * x[:, 1:2] + 0.2126 * x[:, 2:3])
+                peak = ((luma2 - halation_threshold) / max(1e-4, 1.0 - halation_threshold)).clamp(0.0, 1.0).pow(1.4)
+                tkey = ("grade_tint", halation_tint_bgr, str(t.device))
+                tint = self._kernel_cache.get(tkey)
+                if tint is None:
+                    tint = torch.tensor(halation_tint_bgr, device=t.device, dtype=t.dtype).view(1, 3, 1, 1)
+                    self._bounded_cache_set(self._kernel_cache, tkey, tint)
+                src_rgb = luma2.expand_as(x) if bw else torch.maximum(x, orig)
+                glow_src = src_rgb * peak * tint
+                radius = max(3.5, halation_radius * max(0.35, min(h, w) / 720.0))
+                if radius >= 6.0 and min(h, w) >= 64:
+                    ds = max(2, min(4, int(radius // 3)))
+                    sm = self._resize_tensor(glow_src, (max(8, w // ds), max(8, h // ds)))
+                    sm = self._gaussian_blur_tensor(sm, radius / ds)
+                    halo = self._resize_tensor(sm, (w, h))
+                else:
+                    halo = self._gaussian_blur_tensor(glow_src, radius)
+                halo = (halo * halation_strength).clamp(0.0, 0.85)
+                x = 1.0 - (1.0 - x) * (1.0 - halo)
 
-        if grain_strength > 1e-4:
-            gen = torch.Generator(device=t.device)
-            gen.manual_seed(int(seed) & 0xFFFFFFFF)
-            noise = torch.randn((t.shape[0], 1, h, w), generator=gen, device=t.device, dtype=t.dtype) * grain_strength
-            luma3 = 0.0722 * x[:, 0:1] + 0.7152 * x[:, 1:2] + 0.2126 * x[:, 2:3]
-            mid_weight = 0.2 + 3.2 * luma3 * (1.0 - luma3)
-            x = x + noise * mid_weight
+            if vignette_strength > 1e-4:
+                x = x * self._vignette_mask_tensor(h, w, vignette_strength, t.device)
 
-        if strength < 0.9999:
-            x = orig * (1.0 - strength) + x * strength
-        return x.clamp(0.0, 1.0)
+            if grain_strength > 1e-4:
+                gen = torch.Generator(device=t.device)
+                gen.manual_seed(int(seed) & 0xFFFFFFFF)
+                noise = torch.randn((t.shape[0], 1, h, w), generator=gen, device=t.device, dtype=t.dtype) * grain_strength
+                luma3 = 0.0722 * x[:, 0:1] + 0.7152 * x[:, 1:2] + 0.2126 * x[:, 2:3]
+                mid_weight = 0.2 + 3.2 * luma3 * (1.0 - luma3)
+                x = x + noise * mid_weight
+
+            if strength < 0.9999:
+                x = orig * (1.0 - strength) + x * strength
+            return x.clamp(0.0, 1.0)
 
 
 _DEFAULT_PROCESSOR_LOCK = threading.Lock()

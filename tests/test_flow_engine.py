@@ -154,6 +154,32 @@ class FlowEngineTests(unittest.TestCase):
         res4 = telegram_ux.apply_menu_callback(res["cfg"], "ux:quality:masterpiece")
         self.assertEqual(res4["cfg"]["candidates"], 4)
 
+    def test_hd_cached_optical_flow_preserves_midpoint_and_releases_holder(self):
+        import editor_ai as e
+        h, w = 540, 960  # >= 250k pixels -> exercises HD CUDA-resident cached path when CUDA present
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        f0 = np.stack([
+            (40 + 180 * (xx / w)).astype(np.uint8),
+            (30 + 160 * (yy / h)).astype(np.uint8),
+            (50 + 180 * (0.5 + 0.5 * np.sin(xx * 0.02) * np.cos(yy * 0.02))).astype(np.uint8),
+        ], axis=-1)
+        cv2.circle(f0, (440, 260), 70, (240, 235, 255), -1)
+        f1 = cv2.warpAffine(f0, np.float32([[1, 0, 12], [0, 1, -4]]), (w, h), borderMode=cv2.BORDER_REFLECT)
+        gt = cv2.warpAffine(f0, np.float32([[1, 0, 6], [0, 1, -2]]), (w, h), borderMode=cv2.BORDER_REFLECT)
+
+        self.assertTrue(e._same_temporal_scene(f0, f1))
+        self.assertFalse(e._same_temporal_scene(f0, np.full_like(f0, 235)))
+
+        for fn in (e.flow_interp, e.flow_interp2):
+            hold = {}
+            mid1 = fn(f0, f1, 0.5, hold)
+            mid2 = fn(f0, f1, 0.5, hold)  # warm cached pair must be bit-identical
+            np.testing.assert_array_equal(mid1, mid2)
+            mad = float(np.abs(mid1[24:-24, 24:-24].astype(float) - gt[24:-24, 24:-24].astype(float)).mean())
+            self.assertLess(mad, 2.0, f"{fn.__name__} HD midpoint drift too high: MAD={mad}")
+            hold.clear()
+            self.assertEqual(len(hold), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

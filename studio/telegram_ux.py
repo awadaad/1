@@ -66,6 +66,11 @@ QUALITY_TO_CANDIDATES: dict[str, int] = {
     "masterpiece": 4,
 }
 
+QUALITY_MODE_HINT = (
+    "💡 Fast renders 1 full cut for quickest turnaround; Director compares 2 cuts (A/B); "
+    "Masterpiece compares 4 cuts."
+)
+
 MENU_SECTIONS: tuple[str, ...] = ("main", "style", "format", "length", "platforms", "music", "quality")
 
 REMIX_PRESETS: dict[str, dict[str, Any]] = {
@@ -154,14 +159,17 @@ def _current_setting(cfg: Mapping[str, Any] | None, section: str) -> str:
             return "library"
         return "trending"
     if section == "quality":
-        explicit = str(c.get("quality_mode") or "").strip().casefold()
+        explicit = str(c.get("quality_mode") or c.get("quality") or "").strip().casefold()
+        if explicit == "quick":
+            explicit = "fast"
         if explicit in _OPTION_LABELS["quality"]:
             return explicit
         cand = c.get("candidates")
-        if cand == 1:
-            return "fast"
-        if cand == 4:
-            return "masterpiece"
+        if type(cand) is int:
+            if cand == 1:
+                return "fast"
+            if cand == 4:
+                return "masterpiece"
         return "director"
     return ""
 
@@ -218,6 +226,8 @@ def build_main_menu(
     lines.append("Tap any option below or send a name/prompt to start editing.")
 
     q_badge = f" ({int(queue_count)})" if queue_count > 0 else ""
+    cut_count = QUALITY_TO_CANDIDATES.get(quality, 2)
+    cut_word = "cut" if cut_count == 1 else "cuts"
     keyboard = {
         "inline_keyboard": [
             [
@@ -230,7 +240,7 @@ def build_main_menu(
             ],
             [
                 _btn(f"🎵 Music: {music}", "ux:nav:music"),
-                _btn(f"⚡ Mode: {quality}", "ux:nav:quality"),
+                _btn(f"⚡ Mode: {quality} ({cut_count} {cut_word})", "ux:nav:quality"),
             ],
             [
                 _btn("📊 Status", "ux:action:status"),
@@ -249,7 +259,7 @@ def build_settings_keyboard(
     """Build an interactive inline keyboard for a specific settings section.
 
     Supported sections: ``"main"``, ``"style"``, ``"format"``, ``"length"``,
-    ``"platforms"``, ``"music"``.
+    ``"platforms"``, ``"music"``, ``"quality"``.
     """
     sec = str(section or "main").strip().casefold()
     if sec == "main" or sec not in _SECTION_MAP:
@@ -267,6 +277,8 @@ def build_settings_keyboard(
     text = f"{title}\nCurrent: {_short_label(sec, active)}"
     if sec == "style":
         text += f"\n\n{STYLE_CUSTOM_HINT}"
+    elif sec == "quality":
+        text += f"\n\n{QUALITY_MODE_HINT}"
     return text, {"inline_keyboard": rows}
 
 
@@ -374,7 +386,11 @@ def apply_menu_callback(
             updated["quality_mode"] = norm_val
             updated["candidates"] = QUALITY_TO_CANDIDATES.get(norm_val, 2)
 
-        changed = (prev != norm_val) or (kind == "music" and "music_mode" not in (cfg or {}))
+        changed = (
+            (prev != norm_val)
+            or (kind == "music" and "music_mode" not in (cfg or {}))
+            or (kind == "quality" and "quality_mode" not in (cfg or {}))
+        )
         text, kb = build_settings_keyboard(kind, updated)
         return {
             "handled": True,
@@ -534,6 +550,9 @@ def format_live_progress(
     job_id: str | None = None,
     stages: Sequence[tuple[str, str]] | None = None,
     bar_width: int = 10,
+    cut_index: int | None = None,
+    cut_total: int | None = None,
+    pass_label: str | None = None,
 ) -> str:
     """Format a rich live visual progress card with bar, numbered checklist, and elapsed clock."""
     stage_list = tuple(stages) if stages else DEFAULT_PROGRESS_STAGES
@@ -553,7 +572,19 @@ def format_live_progress(
     if job_id:
         header += f"  [#{str(job_id)[:12]}]"
 
-    lines = [header, f"{bar} {pct}%", ""]
+    progress_line = f"{bar} {pct}%"
+    if (
+        type(cut_index) is int
+        and type(cut_total) is int
+        and cut_total > 1
+        and 1 <= cut_index <= cut_total
+    ):
+        progress_line += f" · Cut {cut_index}/{cut_total}"
+    clean_pass = " ".join(str(pass_label or "").split())[:40]
+    if clean_pass:
+        progress_line += f" · {clean_pass}"
+
+    lines = [header, progress_line, ""]
     for idx, (_, label) in enumerate(stage_list, start=1):
         zero = idx - 1
         if zero < active_idx or pct >= 100:
@@ -729,7 +760,7 @@ def format_queue_panel(
     if running:
         jid = str(running.get("id") or running.get("job_id") or "active")[:14]
         subj = " ".join(str(running.get("subject") or running.get("title") or running.get("brief") or "Edit job").split())[:55]
-        stage = " ".join(str(running.get("stage") or "running").split())[:35]
+        stage = " ".join(str(running.get("stage") or "running").split())[:60]
         pct = running.get("percent")
         pct_txt = f" ({int(round(float(pct)))}%)" if isinstance(pct, (int, float)) and math.isfinite(pct) else ""
         elapsed = _fmt_clock(running.get("elapsed_s", 0.0))

@@ -476,6 +476,26 @@ class GPUFrameProcessorAndParityTests(unittest.TestCase):
         self.assertEqual(arr_out.shape, batch.shape)
         self.assertEqual(arr_out.dtype, np.uint8)
 
+        # 10. Fused Lab chroma scaling + single-pass glow/grade/transition parity
+        lab_gpu = gpu.scale_lab_chroma(frame, 0.72)
+        lab_cpu = cpu.scale_lab_chroma(frame, 0.72)
+        self.assertLess(float(np.abs(lab_gpu.astype(float) - lab_cpu.astype(float)).mean()), 1.5)
+
+        mats = [cv2.getRotationMatrix2D((160.0, 90.0), float(k) * 0.4, 1.04 + 0.01 * k).astype(np.float32) for k in range(5)]
+        wb_gpu = gpu.warp_affine_blend(frame, mats, (320, 180))
+        wb_cpu = cpu.warp_affine_blend(frame, mats, (320, 180))
+        self.assertLess(float(np.abs(wb_gpu.astype(float) - wb_cpu.astype(float)).mean()), 2.0)
+
+        t_prev = gpu.to_tensor(frame2)
+        for kind in ("whip_left", "zoom_in", "flash"):
+            sep_grade = fx_engine.process_frame_chain(frame, grade_look="dark_teal_orange", processor=gpu)
+            sep_tr = blend_transition(frame2, sep_grade, 0.48, kind=kind, processor=gpu)
+            fused_tr = fx_engine.process_frame_chain(
+                frame, grade_look="dark_teal_orange", prev_frame=frame2, prev_tensor=t_prev,
+                transition_kind=kind, transition_progress=0.48, processor=gpu,
+            )
+            self.assertLess(float(np.abs(fused_tr.astype(float) - sep_tr.astype(float)).mean()), 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

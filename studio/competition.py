@@ -827,6 +827,96 @@ def exact_duplicate_continuation(records, master_paths, requirement):
                 master_sha256=digests[0])
 
 
+QUALITY_CANDIDATE_COUNTS = {"quick": 1, "fast": 1, "director": 2, "masterpiece": 4}
+
+
+def _normalized_quality(opts):
+    raw = opts.get("quality") if opts.get("quality") is not None else opts.get("quality_mode")
+    if isinstance(raw, str):
+        val = raw.strip().casefold()
+        return val or None
+    return None
+
+
+def resolve_candidate_budget(opts, env_candidates=None):
+    """Resolve (count, baseline, adaptive, limit, norm_quality) for competition trials."""
+    opts = opts or {}
+    configured = os.getenv('EDITOR_CANDIDATES') if env_candidates is None else env_candidates
+    norm_quality = _normalized_quality(opts)
+    if configured is None:
+        cand = opts.get("candidates")
+        if type(cand) is int and 1 <= cand <= 4:
+            configured = str(cand)
+        elif norm_quality in QUALITY_CANDIDATE_COUNTS:
+            configured = str(QUALITY_CANDIDATE_COUNTS[norm_quality])
+    count = int(configured) if configured is not None else BASELINE_CANDIDATES
+    if not 1 <= count <= 4:
+        raise ValueError('EDITOR_CANDIDATES must be 1 through 4')
+    adaptive = configured is None
+    limit = ADAPTIVE_CANDIDATE_LIMIT if adaptive else count
+    return count, count, adaptive, limit, norm_quality
+
+
+def _fast_quality_gates_met(record, requirement):
+    """True when a completed candidate clears all objective technical, story, and brief gates."""
+    if not _candidate_clock_admissible(record):
+        return False
+    faults = _faulted_slots(record)
+    if faults is None:
+        raw_faults = (record.get("metrics") or {}).get("faults_s") or {}
+        if any(raw_faults.get(k) for k in _OBJECTIVE_FAULTS):
+            return False
+    elif faults:
+        return False
+    if not _required_story_clear(record, requirement):
+        return False
+    ba = (record.get("metrics") or {}).get("brief_adherence")
+    if isinstance(ba, dict) and int((ba.get("summary") or {}).get("missed", 0)) > 0:
+        return False
+    return True
+
+
+def _has_cut_prefix(text):
+    head, sep, _ = text.partition(" · ")
+    if not sep:
+        return False
+    parts = head.split()
+    if len(parts) != 2 or parts[0] not in ("Cut", "Candidate", "Polish"):
+        return False
+    num, slash, den = parts[1].partition("/")
+    return bool(slash and num.isdigit() and den.isdigit())
+
+
+def _prefix_progress_text(text, prefix):
+    if not prefix or not isinstance(text, str):
+        return text
+    stripped = text.strip()
+    if not stripped:
+        return text
+    if stripped == prefix or stripped.startswith(f"{prefix} ·") or _has_cut_prefix(stripped):
+        return text
+    return f"{prefix} · {text}"
+
+
+def _scoped_progress(progress, scope):
+    """Wrap a progress callback to prefix non-empty text with scope[0] while preserving signatures."""
+    if progress is None:
+        return None
+
+    def wrapped(*args, **kwargs):
+        prefix = scope[0] if scope else None
+        if prefix:
+            if args and isinstance(args[0], str):
+                args = (_prefix_progress_text(args[0], prefix), *args[1:])
+            elif "text" in kwargs and isinstance(kwargs["text"], str):
+                kwargs = dict(kwargs, text=_prefix_progress_text(kwargs["text"], prefix))
+            elif "message" in kwargs and isinstance(kwargs["message"], str):
+                kwargs = dict(kwargs, message=_prefix_progress_text(kwargs["message"], prefix))
+        return progress(*args, **kwargs)
+
+    return wrapped
+
+
 def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
             meta_title='', music_path=None, out_path=None, candidate_store=None,
             reference_loader=None, preview_factory=None, analysis_memo=None):
@@ -836,18 +926,7 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
                  instructions=str(opts.get("_music_brief") or ""))
     requirement=director.story_brief_requirements(brief["instructions"])
     enabled = opts.get("ai", True) and os.getenv("EDITOR_AI") != "off"
-    configured=os.getenv('EDITOR_CANDIDATES')
-    if configured is None:
-        if isinstance(opts.get("candidates"), int) and 1 <= opts["candidates"] <= 4:
-            configured = str(opts["candidates"])
-        else:
-            configured = {"quick": "1", "fast": "1", "director": "2", "masterpiece": "4"}.get(opts.get("quality"))
-    count=int(configured) if configured is not None else BASELINE_CANDIDATES
-    if not 1 <= count <= 4:
-        raise ValueError('EDITOR_CANDIDATES must be 1 through 4')
-    baseline=count
-    adaptive=configured is None
-    limit=ADAPTIVE_CANDIDATE_LIMIT if adaptive else count
+    count, baseline, adaptive, limit, norm_quality = resolve_candidate_budget(opts)
     extensions=[]
     attempted_count=0
     policy_stop="bounded candidate limit reached" if adaptive else "explicit candidate count completed"
@@ -861,6 +940,7 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
     review_inputs, pairs = {}, {}
     research_cache = {}  # One subject search per request, shared by competing cuts.
     master_paths={}   # local candidate outputs only; not serialized into the audit
+    candidate_scopes = {}
     failed_trials = []
     resumed_trials=[]
     failed_automatic={}  # trial -> independently rechecked local recording fingerprint; never exposed as a new claim
@@ -969,11 +1049,17 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
                         restored=None  # even a verified file must pass fresh decoding
                     if restored:
                         resumed_trials.append(i)
-                        if progress:progress(f"Resuming verified candidate {i+1}; decoded again.",stage=True)
+                        if progress:progress(f"Resuming verified candidate {i+1}/{count}; decoded again.",stage=True)
                 if not restored:
                     automatic_id=None
-                    result = render(srcs, settings, progress, work, seed=seed+i, meta_title=meta_title,
-                                    music_path=best["_music_path"] if locked else music_path, out_path=work/'candidate.mp4')
+                    candidate_scope = [f"Cut {i+1}/{count}" if count > 1 else None]
+                    candidate_scopes[i] = candidate_scope
+                    candidate_progress = _scoped_progress(progress, candidate_scope)
+                    try:
+                        result = render(srcs, settings, candidate_progress, work, seed=seed+i, meta_title=meta_title,
+                                        music_path=best["_music_path"] if locked else music_path, out_path=work/'candidate.mp4')
+                    finally:
+                        candidate_scope[0] = None
                     if rescue_ids and result.get("music"):
                         automatic_id=_automatic_recording_id(result,cache)
                         if automatic_id is None or automatic_id in rescue_ids:
@@ -1095,8 +1181,16 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
         review_inputs.clear()
         info = report[winner]
         old = info['metrics']
-        weak = anchor_transition_repair(best,old) or old['watch']['weak']
-        if not best['degraded'] and best.get('_revise') and critic.audio_preserved(old) and os.getenv('EDITOR_REPAIR','1')=='1' and enabled and best.get("ai") and not (weak or {}).get('anchor_repair'):
+        anchor_weak = anchor_transition_repair(best, old)
+        fast_skip_polish = (
+            norm_quality in ("fast", "quick")
+            and anchor_weak is None
+            and os.getenv("EDITOR_REPAIR") is None
+            and os.getenv("EDITOR_REPAIR_ROUNDS") is None
+            and _fast_quality_gates_met(info, requirement)
+        )
+        weak = anchor_weak if fast_skip_polish else (anchor_weak or old['watch']['weak'])
+        if not fast_skip_polish and not best['degraded'] and best.get('_revise') and critic.audio_preserved(old) and os.getenv('EDITOR_REPAIR','1')=='1' and enabled and best.get("ai") and not (weak or {}).get('anchor_repair'):
             suggested=propose_repair(best,old,brief,ask)
             if suggested:
                 weak=suggested
@@ -1112,10 +1206,14 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
             if index in attempted:
                 break
             attempted.add(index)
+            polish_label = f"Polish {len(repairs)+1}/{rounds}"
             if progress:
-                progress(f"Testing a clean cut at {weak['time_s']}s instead of {weak['kind']}",stage=True)
+                progress(f"{polish_label} · Testing a clean cut at {weak['time_s']}s instead of {weak['kind']}",stage=True)
             record=dict(proposal=weak,action="replace transition with clean cut",accepted=False)
+            winner_scope = candidate_scopes.get(winner)
             try:
+                if winner_scope is not None:
+                    winner_scope[0] = polish_label
                 path,checked=(best["_revise"](index,prior=tuple(accepted_indices)) if accepted_indices
                               else best["_revise"](index))
                 revised=[dict(p) for p in best["timeline"]]
@@ -1138,6 +1236,9 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
                 record["error_type"]=type(error).__name__
                 if progress:
                     progress(f"Optional repair failed ({type(error).__name__}). Keeping the best completed candidate.")
+            finally:
+                if winner_scope is not None:
+                    winner_scope[0] = None
             if record["accepted"]:
                 accepted_indices.append(index)
                 best.update(path=str(path),qc=checked,timeline=revised,sheet=None,_motion_sheet=revised_result.get('_motion_sheet'),

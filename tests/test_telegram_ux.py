@@ -268,6 +268,269 @@ class QueuePanelTests(unittest.TestCase):
         self.assertIn("Idle", idle)
         self.assertIn("Queued: none", idle)
 
+    def test_queue_panel_preserves_multi_cut_render_label(self):
+        stage = "Cut 2/2 · 🎬 Rendering the high-quality edit…"
+        panel = ux.format_queue_panel(
+            running={"id": "j2", "subject": "NLE Choppa", "stage": stage, "percent": 18, "elapsed_s": 1634}
+        )
+        self.assertIn(stage, panel)
+        self.assertIn("18%", panel)
+
+
+class QualityModeAndMultiCutProgressTests(unittest.TestCase):
+    def test_quality_menu_normalization_hint_and_cut_count_badge(self):
+        # Legacy 'quality': 'quick' and 'quality_mode': 'fast' both resolve to Fast (1 cut)
+        for cfg in ({"quality": "quick"}, {"quality": "fast"}, {"quality_mode": "fast"}):
+            text, kb = ux.build_main_menu(cfg)
+            self.assertIn("⚡ Fast (1 cut)", text)
+            mode_btn = next(b for b in _all_buttons(kb) if b["callback_data"] == "ux:nav:quality")
+            self.assertIn("1 cut", mode_btn["text"])
+
+        # Boolean candidates=True must NOT alias integer 1 (fast)
+        text_bool, _ = ux.build_main_menu({"candidates": True})
+        self.assertIn("Director (2 cuts · A/B)", text_bool)
+
+        # Quality submenu shows clear hint explaining 1 vs 2 vs 4 cuts
+        q_text, q_kb = ux.build_settings_keyboard("quality", {})
+        self.assertIn("Fast renders 1 full cut", q_text)
+        self.assertIn("Director compares 2 cuts", q_text)
+        self.assertTrue(all(len(b["callback_data"].encode("utf-8")) <= 64 for b in _all_buttons(q_kb)))
+
+        # Explicitly picking Director from an empty cfg marks changed=True to persist explicit mode
+        r_dir = ux.apply_menu_callback({}, "ux:quality:director")
+        self.assertTrue(r_dir["handled"])
+        self.assertTrue(r_dir["changed"])
+        self.assertEqual(r_dir["cfg"]["quality_mode"], "director")
+        self.assertEqual(r_dir["cfg"]["candidates"], 2)
+        # Picking Director again when already persisted is a no-op
+        r_dir2 = ux.apply_menu_callback(r_dir["cfg"], "ux:quality:director")
+        self.assertFalse(r_dir2["changed"])
+
+    def test_live_progress_card_supports_cut_and_pass_indicators(self):
+        card = ux.format_live_progress(
+            "Cut 2/2 · 🎬 Rendering the high-quality edit…",
+            percent=18,
+            subject="NLE Choppa",
+            elapsed_s=1634,
+            cut_index=2,
+            cut_total=2,
+        )
+        self.assertIn("18% · Cut 2/2", card)
+        self.assertIn("4. ▶️ GPU FX & Render", card)
+        self.assertIn("27:14", card)
+
+        polish_card = ux.format_live_progress(
+            "Polish 1/3 · Testing a clean cut at 4.2s instead of whip",
+            percent=50,
+            pass_label="Polish 1/3",
+        )
+        self.assertIn("50% · Polish 1/3", polish_card)
+        self.assertIn("4. ▶️ GPU FX & Render", polish_card)
+
+    def test_competition_prefixes_multi_cut_and_polish_progress_without_double_prefixing(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from studio import competition
+
+        def make_metrics(weak=None, cost=0.1):
+            return dict(
+                soundtrack=dict(verified=True),
+                watch=dict(joins=[weak] if weak else [], weak=weak, mean_cost=cost),
+                faults_s={k: [] for k in ("black", "frozen", "flashcut", "soft", "repeat")},
+                frames=90,
+                silent=False,
+                intentional_silence=False,
+                av_length_gap_s=0.0,
+                video_error_s=0.0,
+                over_full_scale=0,
+                near_static_s=[],
+                audio_hash="same",
+                lufs=-12.0,
+            )
+
+        events = []
+
+        def progress(text=None, frac=None, stage=False):
+            events.append((text, frac, stage))
+
+        weak = dict(index=1, time_s=4.2, kind="whip", cost=0.8)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def render(srcs, settings, prog, work, **kw):
+                work.mkdir(parents=True, exist_ok=True)
+                p = kw["out_path"]
+                p.write_bytes(f"cut {kw['seed']}".encode())
+                prog("Checking source video metadata…", stage=True)
+                prog("🎬 Rendering the high-quality edit…", stage=True)
+                prog(None, frac=0.18)
+                prog(None, frac=1.0)
+                prog("🔁 Testing repair render 1/4 for shot 13 while preserving story evidence…", stage=True)
+                prog(None, frac=0.5)
+                # Already-prefixed messages must not be double-prefixed
+                prog("Cut 2/2 · already prefixed", stage=False)
+
+                def revise(index, prior=()):
+                    rev_path = work / f"rev_{index}.mp4"
+                    rev_path.write_bytes(b"revised")
+                    prog(None, frac=0.25)
+                    prog("Applying clean cut", stage=False)
+                    return rev_path, {"notes": []}
+
+                return dict(
+                    path=p,
+                    mode="montage",
+                    timeline=[dict(t0=0.0, dur=4.2, tin=None), dict(t0=4.2, dur=4.0, tin="whip")],
+                    excerpt={},
+                    music=True,
+                    pace=0.5,
+                    _preview=lambda path: path,
+                    _revise=revise,
+                    transitions={"whip": 1},
+                )
+
+            with mock.patch.dict(os.environ, {"EDITOR_CANDIDATES": "2", "EDITOR_REPAIR": "1", "EDITOR_REPAIR_ROUNDS": "3"}), \
+                 mock.patch.object(
+                     competition,
+                     "inspect_render",
+                     side_effect=[make_metrics(weak=weak, cost=0.1), make_metrics(weak=weak, cost=0.2), make_metrics(weak=None, cost=0.05)],
+                 ), \
+                 mock.patch.object(competition, "refresh"):
+                competition.compete(
+                    render, None, root, root, [], dict(ai=False, pace="fast", preview=False), progress, root
+                )
+
+        texts = [t for t, _, _ in events if t]
+        self.assertIn("Cut 1/2 · 🎬 Rendering the high-quality edit…", texts)
+        self.assertIn("Cut 2/2 · 🎬 Rendering the high-quality edit…", texts)
+        self.assertIn("Cut 1/2 · 🔁 Testing repair render 1/4 for shot 13 while preserving story evidence…", texts)
+        self.assertIn("Cut 2/2 · 🔁 Testing repair render 1/4 for shot 13 while preserving story evidence…", texts)
+        self.assertIn("Polish 1/3 · Testing a clean cut at 4.2s instead of whip", texts)
+        self.assertIn("Polish 1/3 · Applying clean cut", texts)
+        # Never bare unprefixed render banner during multi-cut competition
+        self.assertNotIn("🎬 Rendering the high-quality edit…", texts)
+        # Never double-prefixed
+        self.assertFalse(any("Cut 2/2 · Cut 2/2" in t for t in texts))
+        # Numeric frac-only updates keep text=None intact
+        self.assertIn((None, 0.18, False), events)
+        self.assertIn((None, 0.25, False), events)
+
+    def test_candidate_budget_resolution_and_fast_mode_avoids_extra_renders(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from studio import competition
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("EDITOR_CANDIDATES", None)
+            os.environ.pop("EDITOR_REPAIR", None)
+            os.environ.pop("EDITOR_REPAIR_ROUNDS", None)
+
+            # Default adaptive behavior preserved: baseline=2, adaptive=True, limit=4
+            self.assertEqual(competition.resolve_candidate_budget({}), (2, 2, True, 4, None))
+            # Fast / quick via either 'quality' or 'quality_mode': strictly 1 cut, non-adaptive
+            self.assertEqual(competition.resolve_candidate_budget({"quality": "fast"}), (1, 1, False, 1, "fast"))
+            self.assertEqual(competition.resolve_candidate_budget({"quality": "Quick"}), (1, 1, False, 1, "quick"))
+            self.assertEqual(competition.resolve_candidate_budget({"quality_mode": "fast"}), (1, 1, False, 1, "fast"))
+            # Director & Masterpiece preserved cleanly
+            self.assertEqual(competition.resolve_candidate_budget({"quality": "director"}), (2, 2, False, 2, "director"))
+            self.assertEqual(competition.resolve_candidate_budget({"quality": "masterpiece"}), (4, 4, False, 4, "masterpiece"))
+            # Bool candidates=True is ignored (falls back cleanly, not treated as 1)
+            self.assertEqual(competition.resolve_candidate_budget({"candidates": True}), (2, 2, True, 4, None))
+
+            # Fast mode with clean candidate 1 skips optional aesthetic-only transition polish re-renders
+            weak = dict(index=1, time_s=2.0, kind="zoom", cost=0.35)
+            clean_metrics = dict(
+                soundtrack=dict(verified=True),
+                watch=dict(joins=[weak], weak=weak, mean_cost=0.12),
+                faults_s={k: [] for k in ("black", "frozen", "flashcut", "soft", "repeat")},
+                frames=90,
+                silent=False,
+                intentional_silence=False,
+                av_length_gap_s=0.0,
+                video_error_s=0.0,
+                over_full_scale=0,
+                near_static_s=[],
+                audio_hash="same",
+                lufs=-14.0,
+                brief_adherence={"summary": {"met": 5, "missed": 0, "uncertain": 0}},
+            )
+            revise = mock.Mock(side_effect=AssertionError("fast mode should skip optional taste polish when gates pass"))
+            render_calls = []
+
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+
+                def render(srcs, settings, prog, work, **kw):
+                    render_calls.append(kw["seed"])
+                    work.mkdir(parents=True, exist_ok=True)
+                    p = kw["out_path"]
+                    p.write_bytes(b"fast cut 1")
+                    if prog:
+                        prog("🎬 Rendering the high-quality edit…", stage=True)
+                    return dict(
+                        path=p,
+                        mode="montage",
+                        timeline=[dict(t0=0.0, dur=2.0, tin=None), dict(t0=2.0, dur=2.0, tin="zoom")],
+                        excerpt={},
+                        music=True,
+                        pace=0.5,
+                        _preview=lambda path: path,
+                        _revise=revise,
+                        transitions={"zoom": 1},
+                    )
+
+                msgs = []
+                with mock.patch.object(competition, "inspect_render", return_value=clean_metrics), \
+                     mock.patch.object(competition, "refresh"):
+                    res = competition.compete(
+                        render, None, root, root, [],
+                        dict(ai=False, quality="fast", preview=False),
+                        lambda text=None, frac=None, stage=False: msgs.append(text) if text else None,
+                        root,
+                    )
+                self.assertEqual(render_calls, [0])
+                self.assertEqual(res["competition"]["trials"], 1)
+                self.assertEqual(res["competition"]["candidate_policy"]["mode"], "explicit fixed count")
+                revise.assert_not_called()
+                # Single-cut mode keeps clean unprefixed render banner
+                self.assertIn("🎬 Rendering the high-quality edit…", msgs)
+
+                # If a brief check WAS missed in fast mode, optional repair IS still allowed to run!
+                missed_metrics = dict(clean_metrics, brief_adherence={"summary": {"met": 4, "missed": 1, "uncertain": 0}})
+                revise_needed = mock.Mock(return_value=(root / "rev.mp4", {"notes": []}))
+                (root / "rev.mp4").write_bytes(b"revised")
+
+                def render_missed(srcs, settings, prog, work, **kw):
+                    work.mkdir(parents=True, exist_ok=True)
+                    p = kw["out_path"]
+                    p.write_bytes(b"fast cut missed")
+                    return dict(
+                        path=p,
+                        mode="montage",
+                        timeline=[dict(t0=0.0, dur=2.0, tin=None), dict(t0=2.0, dur=2.0, tin="zoom")],
+                        excerpt={},
+                        music=True,
+                        pace=0.5,
+                        _preview=lambda path: path,
+                        _revise=revise_needed,
+                        transitions={"zoom": 1},
+                    )
+
+                m2 = root / "m2"
+                m2.mkdir()
+                with mock.patch.object(competition, "inspect_render", side_effect=[missed_metrics, clean_metrics]), \
+                     mock.patch.object(competition, "refresh"):
+                    competition.compete(
+                        render_missed, None, m2, m2, [],
+                        dict(ai=False, quality_mode="fast", preview=False), None, m2,
+                    )
+                revise_needed.assert_called_once_with(1)
+
 
 if __name__ == "__main__":
     unittest.main()

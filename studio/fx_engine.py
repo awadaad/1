@@ -1133,11 +1133,129 @@ class SpringCameraTracker:
         return proc.crop_and_resize(arr, rect, (int(out_size[0]), int(out_size[1])))
 
 
+def _blend_transition_gpu(
+    proc: GPUFrameProcessor,
+    ta,
+    tb,
+    p: float,
+    k: str,
+    *,
+    no_flash: bool = False,
+    no_glow: bool = False,
+    strength: float = 1.0,
+):
+    """Execute supported transitions directly on GPU float32 `(1, 3, H, W)` tensors without CPU roundtrips."""
+    torch = proc._torch
+    with torch.no_grad():
+        h, w = int(tb.shape[-2]), int(tb.shape[-1])
+        if int(ta.shape[-2]) != h or int(ta.shape[-1]) != w:
+            ta = proc.resize(ta, (w, h))
+        s = float(max(0.0, min(1.5, strength)))
+        if p <= 0.0:
+            return ta
+        if p >= 1.0:
+            return tb
+        if k in ("cut", "hard_cut"):
+            return ta if p < 0.5 else tb
+        if k == "flash":
+            base_t = ta if p < 0.5 else tb
+            if no_flash or s <= 1e-4:
+                return base_t
+            if p < 0.5:
+                rise = max(0.0, (p - 0.25) / 0.25)
+                flash_amt = 0.65 * (rise ** 2.2) * min(1.0, s)
+            else:
+                flash_amt = 0.82 * math.exp(-(p - 0.5) * 6.5) * min(1.0, s)
+            if flash_amt <= 1e-3:
+                return base_t
+            tkey = ("flash_tint", str(base_t.device))
+            tint = proc._kernel_cache.get(tkey)
+            if tint is None:
+                tint = torch.tensor([0.92, 0.97, 1.0], device=base_t.device, dtype=base_t.dtype).view(1, 3, 1, 1)
+                proc._bounded_cache_set(proc._kernel_cache, tkey, tint)
+            out_t = 1.0 - (1.0 - base_t) * (1.0 - flash_amt * tint)
+            if not no_glow and flash_amt > 0.12:
+                blur_t = proc.gaussian_blur(out_t, max(2.0, min(w, h) * 0.015))
+                out_t = (1.0 - (1.0 - out_t) * (1.0 - blur_t * (0.28 * flash_amt))).clamp(0.0, 1.0)
+            return out_t
+        if k == "dissolve":
+            alpha = p * p * (3.0 - 2.0 * p)
+            return proc.blend(ta, tb, alpha)
+        if k.startswith("whip_"):
+            direction = k.split("_", 1)[1]
+            angle_deg, _, _ = _WHIP_ANGLES[direction]
+            u, vel = _whip_ease(p)
+            is_horiz = direction in ("left", "right")
+            axis_dim = w if is_horiz else h
+            feather = max(3.0, axis_dim * 0.24 * vel)
+            if direction == "left":
+                Ma = np.array([[1.0, 0.0, -u * w], [0.0, 1.0, 0.0]], dtype=np.float32)
+                Mb = np.array([[1.0, 0.0, (1.0 - u) * w], [0.0, 1.0, 0.0]], dtype=np.float32)
+                split_pos = (1.0 - u) * (w + 2.0 * feather) - feather
+                coords = np.arange(w, dtype=np.float32)
+                t_mask = np.clip((coords - split_pos) / feather * 0.5 + 0.5, 0.0, 1.0)
+            elif direction == "right":
+                Ma = np.array([[1.0, 0.0, u * w], [0.0, 1.0, 0.0]], dtype=np.float32)
+                Mb = np.array([[1.0, 0.0, -(1.0 - u) * w], [0.0, 1.0, 0.0]], dtype=np.float32)
+                split_pos = u * (w + 2.0 * feather) - feather
+                coords = np.arange(w, dtype=np.float32)
+                t_mask = np.clip((split_pos - coords) / feather * 0.5 + 0.5, 0.0, 1.0)
+            elif direction == "up":
+                Ma = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, -u * h]], dtype=np.float32)
+                Mb = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, (1.0 - u) * h]], dtype=np.float32)
+                split_pos = (1.0 - u) * (h + 2.0 * feather) - feather
+                coords = np.arange(h, dtype=np.float32)
+                t_mask = np.clip((coords - split_pos) / feather * 0.5 + 0.5, 0.0, 1.0)
+            else:
+                Ma = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, u * h]], dtype=np.float32)
+                Mb = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, -(1.0 - u) * h]], dtype=np.float32)
+                split_pos = u * (h + 2.0 * feather) - feather
+                coords = np.arange(h, dtype=np.float32)
+                t_mask = np.clip((split_pos - coords) / feather * 0.5 + 0.5, 0.0, 1.0)
+            m1d = (t_mask * t_mask * (3.0 - 2.0 * t_mask)).astype(np.float32)
+            blur_len = int(round(axis_dim * 0.11 * vel * s))
+            wa = proc.warp_affine(ta, Ma, (w, h), border="reflect")
+            wb = proc.warp_affine(tb, Mb, (w, h), border="reflect")
+            mt = torch.from_numpy(m1d).to(device=wa.device, dtype=wa.dtype)
+            mt = mt.view(1, 1, 1, w) if is_horiz else mt.view(1, 1, h, 1)
+            cur = wa * (1.0 - mt) + wb * mt
+            if blur_len >= 3:
+                cur = proc.directional_blur(cur, angle_deg, blur_len)
+            if vel * s > 0.35:
+                cur = proc.chromatic_aberration(cur, min(0.007, 0.0045 * vel * s))
+            return cur
+        if k in ("zoom_in", "zoom_out"):
+            u, vel = _whip_ease(p)
+            mix = float(max(0.0, min(1.0, (p - 0.24) / 0.48)))
+            mix = mix * mix * (3.0 - 2.0 * mix)
+            cx_px, cy_px = (w - 1) * 0.5, (h - 1) * 0.5
+            if k == "zoom_in":
+                za = 1.0 + 0.75 * s * (u ** 1.40)
+                zb = max(0.86, 1.0 - 0.16 * s * ((1.0 - u) ** 1.85))
+            else:
+                za = max(0.86, 1.0 - 0.16 * s * (u ** 1.85))
+                zb = 1.0 + 0.75 * s * ((1.0 - u) ** 1.40)
+            Ma = np.array([[za, 0.0, cx_px * (1.0 - za)], [0.0, za, cy_px * (1.0 - za)]], dtype=np.float32)
+            Mb = np.array([[zb, 0.0, cx_px * (1.0 - zb)], [0.0, zb, cy_px * (1.0 - zb)]], dtype=np.float32)
+            rad = min(0.24, 0.18 * vel * s)
+            wa = proc.warp_affine(ta, Ma, (w, h), border="reflect")
+            wb = proc.warp_affine(tb, Mb, (w, h), border="reflect")
+            cur = proc.blend(wa, wb, mix)
+            if rad >= 0.006:
+                cur = proc.radial_zoom_blur(cur, rad, samples=18)
+            if vel * s > 0.42:
+                cur = proc.chromatic_aberration(cur, min(0.006, 0.0038 * vel * s))
+            return cur
+        return tb
+
+
 def process_frame_chain(
     frame: np.ndarray,
     *,
     t: float = 0.0,
     duration: float = 1.0,
+    lab_chroma_scale: float = 1.0,
+    glow_strength: float = 0.0,
     camera_kw: dict[str, Any] | None = None,
     color_params: dict[str, Any] | None = None,
     grade_look: str | None = None,
@@ -1145,12 +1263,13 @@ def process_frame_chain(
     no_glow: bool = False,
     no_flash: bool = False,
     prev_frame: np.ndarray | None = None,
+    prev_tensor=None,
     transition_kind: str | None = None,
     transition_progress: float = 0.0,
     seed: int = 0,
     processor: GPUFrameProcessor | None = None,
 ) -> np.ndarray:
-    """Single-pass CUDA frame pipeline: camera FX + color grade/halation + transition.
+    """Single-pass CUDA frame pipeline: Lab chroma guard + glow + camera FX + color grade/halation + transition.
 
     Uploads the frame to the GPU ONCE, chains all supported tensor operations
     directly on-device without intermediate CPU↔GPU copies, and downloads ONCE.
@@ -1159,6 +1278,8 @@ def process_frame_chain(
     proc = processor if processor is not None else get_gpu_processor("auto")
     if not getattr(proc, "is_cuda", False):
         out = frame
+        if float(lab_chroma_scale) < 0.98:
+            out = proc.scale_lab_chroma(out, float(lab_chroma_scale))
         if camera_kw:
             out = apply_camera_fx(out, t=t, duration=duration, seed=seed, processor=proc, **camera_kw)
         if isinstance(color_params, dict) and color_params:
@@ -1194,105 +1315,125 @@ def process_frame_chain(
             )
         return out
 
-    # --- Single-pass CUDA path: ONE upload, all FX on GPU, ONE download ---
+    # --- Single-pass CUDA path: ONE upload, all FX + transition on GPU, ONE download ---
     h, w = frame.shape[:2]
-    t_cur = proc.to_tensor(frame)
+    with proc._torch.no_grad():
+        t_cur = proc.to_tensor(frame)
 
-    if camera_kw:
-        ck = camera_kw
-        zoom = float(ck.get("zoom", 1.0))
-        punch = ck.get("punch")
-        punch_strength = float(ck.get("punch_strength", 0.16))
-        beats = ck.get("beats", ())
-        shake_strength = float(ck.get("shake_strength", 0.0))
-        whip_dir = ck.get("whip_dir")
-        whip_amount = float(ck.get("whip_amount", 0.0))
-        radial_blur = float(ck.get("radial_blur", 0.0))
-        chroma_strength = float(ck.get("chroma_strength", 0.0))
-        impact_strength = float(ck.get("impact_strength", 0.0))
-        velocity = float(ck.get("velocity", 1.0))
-        center = ck.get("center", (0.5, 0.5))
+        if float(lab_chroma_scale) < 0.98:
+            t_cur = proc.scale_lab_chroma(t_cur, float(lab_chroma_scale))
 
-        eff_zoom = max(0.5, min(2.5, zoom))
-        if punch in ("in", "out") and punch_strength > 1e-4:
-            eff_zoom *= spring_punch_zoom(t, punch_zoom=1.0 + punch_strength, direction=punch)
-        dx_n, dy_n, rot_deg, imp_env = (0.0, 0.0, 0.0, 0.0)
-        if beats and (shake_strength > 1e-4 or impact_strength > 1e-4):
-            dx_n, dy_n, rot_deg, imp_env = beat_impact_shake(t, beats=beats, strength=max(shake_strength, impact_strength), seed=seed)
-        shift_x = dx_n * w * (1.0 if shake_strength > 1e-4 else 0.0)
-        shift_y = dy_n * h * (1.0 if shake_strength > 1e-4 else 0.0)
-        rot_eff = rot_deg * (1.0 if shake_strength > 1e-4 else 0.0)
-        if whip_dir in _WHIP_ANGLES and whip_amount > 1e-4:
-            whip_ang_deg = _WHIP_ANGLES[whip_dir][0]
-            ang_rad = math.radians(whip_ang_deg)
-            shift_x += math.cos(ang_rad) * whip_amount * w * 0.28
-            shift_y += math.sin(ang_rad) * whip_amount * h * 0.28
-        if abs(eff_zoom - 1.0) > 1e-3 or abs(shift_x) > 0.25 or abs(shift_y) > 0.25 or abs(rot_eff) > 0.05:
-            cx_px = float(center[0]) * w
-            cy_px = float(center[1]) * h
-            mat = cv2.getRotationMatrix2D((cx_px, cy_px), rot_eff, eff_zoom)
-            mat[0, 2] += shift_x
-            mat[1, 2] += shift_y
-            t_cur = proc.warp_affine(t_cur, mat, (w, h))
-        if whip_dir in _WHIP_ANGLES and whip_amount > 0.02:
-            blur_len = int(round(max(3.0, whip_amount * max(h, w) * 0.045)))
-            t_cur = proc.directional_blur(t_cur, _WHIP_ANGLES[whip_dir][0], blur_len)
-        eff_radial = radial_blur + (0.022 * max(0.0, velocity - 1.45)) + (0.045 * imp_env * impact_strength)
-        if eff_radial > 0.005:
-            t_cur = proc.radial_zoom_blur(t_cur, min(0.24, eff_radial), center=center, samples=16)
-        eff_chroma = chroma_strength * max(0.35, imp_env if beats else 1.0)
-        if eff_chroma > 0.001:
-            t_cur = proc.chromatic_aberration(t_cur, min(0.025, eff_chroma), center=center)
+        if float(glow_strength) > 0.01:
+            t_cur = proc.add_glow_tensor(t_cur, float(glow_strength))
 
-    if isinstance(color_params, dict) and color_params:
-        hal_s = 0.0 if no_glow else float(color_params.get("halation") or 0.0)
-        t_cur = proc.grade_frame(
-            t_cur,
-            contrast=float(color_params.get("contrast") or 0.0),
-            saturation=float(color_params.get("saturation") if color_params.get("saturation") is not None else 1.0),
-            gamma=float(color_params.get("gamma") if color_params.get("gamma") is not None else 1.0),
-            shadow_lift=float(color_params.get("shadow_lift") or 0.0),
-            highlight_rolloff=float(color_params.get("highlight_rolloff") if color_params.get("highlight_rolloff") is not None else 0.25),
-            shadows_bgr=tuple(color_params.get("shadows_bgr") or (0.0, 0.0, 0.0)),
-            midtones_bgr=tuple(color_params.get("midtones_bgr") or (0.0, 0.0, 0.0)),
-            highlights_bgr=tuple(color_params.get("highlights_bgr") or (0.0, 0.0, 0.0)),
-            bw=bool(float(color_params.get("bw_prob") or 0.0) >= 0.75),
-            halation_strength=hal_s,
-            vignette_strength=0.0,
-            grain_strength=0.0,
-            strength=float(grade_strength),
-            seed=seed,
+        if camera_kw:
+            ck = camera_kw
+            zoom = float(ck.get("zoom", 1.0))
+            punch = ck.get("punch")
+            punch_strength = float(ck.get("punch_strength", 0.16))
+            beats = ck.get("beats", ())
+            shake_strength = float(ck.get("shake_strength", 0.0))
+            whip_dir = ck.get("whip_dir")
+            whip_amount = float(ck.get("whip_amount", 0.0))
+            radial_blur = float(ck.get("radial_blur", 0.0))
+            chroma_strength = float(ck.get("chroma_strength", 0.0))
+            impact_strength = float(ck.get("impact_strength", 0.0))
+            velocity = float(ck.get("velocity", 1.0))
+            center = ck.get("center", (0.5, 0.5))
+
+            eff_zoom = max(0.5, min(2.5, zoom))
+            if punch in ("in", "out") and punch_strength > 1e-4:
+                eff_zoom *= spring_punch_zoom(t, punch_zoom=1.0 + punch_strength, direction=punch)
+            dx_n, dy_n, rot_deg, imp_env = (0.0, 0.0, 0.0, 0.0)
+            if beats and (shake_strength > 1e-4 or impact_strength > 1e-4):
+                dx_n, dy_n, rot_deg, imp_env = beat_impact_shake(t, beats=beats, strength=max(shake_strength, impact_strength), seed=seed)
+            shift_x = dx_n * w * (1.0 if shake_strength > 1e-4 else 0.0)
+            shift_y = dy_n * h * (1.0 if shake_strength > 1e-4 else 0.0)
+            rot_eff = rot_deg * (1.0 if shake_strength > 1e-4 else 0.0)
+            if whip_dir in _WHIP_ANGLES and whip_amount > 1e-4:
+                whip_ang_deg = _WHIP_ANGLES[whip_dir][0]
+                ang_rad = math.radians(whip_ang_deg)
+                shift_x += math.cos(ang_rad) * whip_amount * w * 0.28
+                shift_y += math.sin(ang_rad) * whip_amount * h * 0.28
+            if abs(eff_zoom - 1.0) > 1e-3 or abs(shift_x) > 0.25 or abs(shift_y) > 0.25 or abs(rot_eff) > 0.05:
+                cx_px = float(center[0]) * w
+                cy_px = float(center[1]) * h
+                mat = cv2.getRotationMatrix2D((cx_px, cy_px), rot_eff, eff_zoom)
+                mat[0, 2] += shift_x
+                mat[1, 2] += shift_y
+                t_cur = proc.warp_affine(t_cur, mat, (w, h))
+            if whip_dir in _WHIP_ANGLES and whip_amount > 0.02:
+                blur_len = int(round(max(3.0, whip_amount * max(h, w) * 0.045)))
+                t_cur = proc.directional_blur(t_cur, _WHIP_ANGLES[whip_dir][0], blur_len)
+            eff_radial = radial_blur + (0.022 * max(0.0, velocity - 1.45)) + (0.045 * imp_env * impact_strength)
+            if eff_radial > 0.005:
+                t_cur = proc.radial_zoom_blur(t_cur, min(0.24, eff_radial), center=center, samples=16)
+            eff_chroma = chroma_strength * max(0.35, imp_env if beats else 1.0)
+            if eff_chroma > 0.001:
+                t_cur = proc.chromatic_aberration(t_cur, min(0.025, eff_chroma), center=center)
+
+        if isinstance(color_params, dict) and color_params:
+            hal_s = 0.0 if no_glow else float(color_params.get("halation") or 0.0)
+            t_cur = proc.grade_frame(
+                t_cur,
+                contrast=float(color_params.get("contrast") or 0.0),
+                saturation=float(color_params.get("saturation") if color_params.get("saturation") is not None else 1.0),
+                gamma=float(color_params.get("gamma") if color_params.get("gamma") is not None else 1.0),
+                shadow_lift=float(color_params.get("shadow_lift") or 0.0),
+                highlight_rolloff=float(color_params.get("highlight_rolloff") if color_params.get("highlight_rolloff") is not None else 0.25),
+                shadows_bgr=tuple(color_params.get("shadows_bgr") or (0.0, 0.0, 0.0)),
+                midtones_bgr=tuple(color_params.get("midtones_bgr") or (0.0, 0.0, 0.0)),
+                highlights_bgr=tuple(color_params.get("highlights_bgr") or (0.0, 0.0, 0.0)),
+                bw=bool(float(color_params.get("bw_prob") or 0.0) >= 0.75),
+                halation_strength=hal_s,
+                vignette_strength=0.0,
+                grain_strength=0.0,
+                strength=float(grade_strength),
+                seed=seed,
+            )
+        elif isinstance(grade_look, str) and grade_look in COLOR_GRADES and grade_look != "neutral":
+            spec = COLOR_GRADES[grade_look]
+            hal_s = 0.0 if no_glow else float(spec.get("halation_strength", 0.0))
+            t_cur = proc.grade_frame(
+                t_cur,
+                contrast=float(spec.get("contrast", 0.0)),
+                saturation=float(spec.get("saturation", 1.0)),
+                gamma=float(spec.get("gamma", 1.0)),
+                shadow_lift=float(spec.get("shadow_lift", 0.0)),
+                highlight_rolloff=float(spec.get("highlight_rolloff", 0.25)),
+                shadows_bgr=tuple(spec.get("shadows_bgr", (0.0, 0.0, 0.0))),
+                midtones_bgr=tuple(spec.get("midtones_bgr", (0.0, 0.0, 0.0))),
+                highlights_bgr=tuple(spec.get("highlights_bgr", (0.0, 0.0, 0.0))),
+                bw=bool(spec.get("bw", False)),
+                halation_strength=hal_s,
+                halation_threshold=float(spec.get("halation_threshold", 0.78)),
+                halation_radius=float(spec.get("halation_radius", 14.0)),
+                halation_tint_bgr=tuple(spec.get("halation_tint_bgr", (0.65, 0.85, 1.0))),
+                vignette_strength=0.0,
+                grain_strength=0.0,
+                strength=float(grade_strength),
+                seed=seed,
+            )
+
+        has_tr = (
+            (prev_tensor is not None or prev_frame is not None)
+            and isinstance(transition_kind, str)
+            and transition_kind in TRANSITION_KINDS
+            and transition_kind not in ("cut", "hard_cut")
         )
-    elif isinstance(grade_look, str) and grade_look in COLOR_GRADES and grade_look != "neutral":
-        spec = COLOR_GRADES[grade_look]
-        hal_s = 0.0 if no_glow else float(spec.get("halation_strength", 0.0))
-        t_cur = proc.grade_frame(
-            t_cur,
-            contrast=float(spec.get("contrast", 0.0)),
-            saturation=float(spec.get("saturation", 1.0)),
-            gamma=float(spec.get("gamma", 1.0)),
-            shadow_lift=float(spec.get("shadow_lift", 0.0)),
-            highlight_rolloff=float(spec.get("highlight_rolloff", 0.25)),
-            shadows_bgr=tuple(spec.get("shadows_bgr", (0.0, 0.0, 0.0))),
-            midtones_bgr=tuple(spec.get("midtones_bgr", (0.0, 0.0, 0.0))),
-            highlights_bgr=tuple(spec.get("highlights_bgr", (0.0, 0.0, 0.0))),
-            bw=bool(spec.get("bw", False)),
-            halation_strength=hal_s,
-            halation_threshold=float(spec.get("halation_threshold", 0.78)),
-            halation_radius=float(spec.get("halation_radius", 14.0)),
-            halation_tint_bgr=tuple(spec.get("halation_tint_bgr", (0.65, 0.85, 1.0))),
-            vignette_strength=0.0,
-            grain_strength=0.0,
-            strength=float(grade_strength),
-            seed=seed,
-        )
+        if has_tr and transition_kind != "flow_dissolve":
+            ta = prev_tensor if prev_tensor is not None else proc.to_tensor(prev_frame)
+            t_cur = _blend_transition_gpu(
+                proc, ta, t_cur, float(max(0.0, min(1.0, transition_progress))),
+                transition_kind, no_flash=no_flash, no_glow=no_glow,
+            )
+            return proc.from_tensor(t_cur, single=True)
 
-    out = proc.from_tensor(t_cur, single=True)
-    if (prev_frame is not None and isinstance(transition_kind, str)
-            and transition_kind in TRANSITION_KINDS and transition_kind not in ("cut", "hard_cut")):
-        out = blend_transition(
-            prev_frame, out, float(transition_progress), kind=transition_kind,
-            no_flash=no_flash, no_glow=no_glow,
-            use_flow=(transition_kind == "flow_dissolve"), processor=proc,
-        )
-    return out
+        out = proc.from_tensor(t_cur, single=True)
+        if has_tr and prev_frame is not None:
+            out = blend_transition(
+                prev_frame, out, float(transition_progress), kind=transition_kind,
+                no_flash=no_flash, no_glow=no_glow,
+                use_flow=(transition_kind == "flow_dissolve"), processor=proc,
+            )
+        return out
