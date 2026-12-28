@@ -10,6 +10,7 @@ import queue
 import tempfile
 import threading
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -18,7 +19,7 @@ import numpy as np
 
 import editor_ai as e
 from studio import brief as brief_mod
-from studio import campaign, checkpoints, competition, director, score as soundtrack
+from studio import campaign, checkpoints, competition, director, picker, score as soundtrack
 
 CIRCA_BRIEF = (
     "Make a 15-second vertical ad for CIRCA. It should feel like discovering how the watch is made. "
@@ -414,6 +415,191 @@ class CircaEndToEndRenderTests(unittest.TestCase):
                     cap7.release()
                 self.assertFalse(is_royal_blue(r362), f"Remix frame 362 (0:06) still showed reveal clip (BGR={r362.mean(axis=(0,1))})")
                 self.assertTrue(is_royal_blue(r422), f"Remix frame 422 (0:07) did not display reveal clip (BGR={r422.mean(axis=(0,1))})")
+
+
+def _make_wav_fixture(path: Path, seconds: int = 16) -> Path:
+    rate = 8000
+    data = np.zeros(seconds * rate, dtype="<i2")
+    rng = np.random.default_rng(42)
+    pulse = rng.integers(-4500, 4500, 800, dtype="<i2")
+    for start in range(0, len(data), rate // 2):
+        data[start:start + 800] = pulse
+    with wave.open(str(path), "wb") as stream:
+        stream.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        stream.writeframes(data.tobytes())
+    return path
+
+
+class NamedSongOnlineDownloadTests(unittest.TestCase):
+    """Regression tests for online named-song download in check_recording, fetch_song, and Bot.run_job."""
+
+    def test_check_recording_downloads_named_song_online_by_default_and_when_enabled(self):
+        song = "Nle Choppa Beatbox 4"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_lib = root / "empty_library"
+            empty_lib.mkdir()
+            cache_dir = root / "cache"
+            cache_dir.mkdir()
+            wav = _make_wav_fixture(root / "beatbox4.wav", seconds=16)
+
+            for env_val in (None, "1"):
+                with self.subTest(EDITOR_ONLINE_MUSIC=env_val):
+                    env_patch = {"EDITOR_MUSIC_LIBRARY": str(empty_lib)}
+                    if env_val is not None:
+                        env_patch["EDITOR_ONLINE_MUSIC"] = env_val
+                    with patch.dict(os.environ, env_patch, clear=False), \
+                         patch.object(e, "CACHE", cache_dir), \
+                         patch.object(e, "_ytdlp", return_value=["mock-ytdlp"]), \
+                         patch.object(picker, "fetch_trending_audio", return_value=wav) as fetch_mock:
+                        if env_val is None:
+                            os.environ.pop("EDITOR_ONLINE_MUSIC", None)
+                        checked = e.check_recording({"song": song, "length": 15})
+                    fetch_mock.assert_called_once_with(
+                        {"title": song, "query": f"{song} official audio"},
+                        cache_dir,
+                        ytdlp_prefix=["mock-ytdlp"],
+                        timeout=60,
+                    )
+                    self.assertEqual(checked["file"], wav)
+                    self.assertEqual(checked["named"]["source"], "named")
+                    self.assertEqual(checked["named"]["title"], song)
+                    self.assertGreaterEqual(checked["prepared"]["dur"], 15.0)
+
+    def test_check_recording_online_failure_reports_both_library_and_online_checked(self):
+        song = "Nle Choppa Beatbox 4"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_lib = root / "empty_library"
+            empty_lib.mkdir()
+            cache_dir = root / "cache"
+            cache_dir.mkdir()
+            with patch.dict(os.environ, {"EDITOR_MUSIC_LIBRARY": str(empty_lib), "EDITOR_ONLINE_MUSIC": "1"}, clear=False), \
+                 patch.object(e, "CACHE", cache_dir), \
+                 patch.object(e, "_ytdlp", return_value=["mock-ytdlp"]), \
+                 patch.object(picker, "fetch_trending_audio", return_value=None) as fetch_mock:
+                with self.assertRaises(e.UserError) as ctx:
+                    e.check_recording({"song": song, "length": 15})
+            fetch_mock.assert_called_once()
+            self.assertEqual(
+                str(ctx.exception),
+                f"I couldn't find or download “{song}” (checked local library and online search). "
+                "Upload the audio file in Telegram or try another song name.",
+            )
+
+    def test_check_recording_refuses_online_when_library_mode_or_env_disabled(self):
+        song = "Nle Choppa Beatbox 4"
+        expected_err = (
+            f"I couldn't find the exact recording “{song}” in your authorized music library. "
+            "Upload it or add it to the library."
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_lib = root / "empty_library"
+            empty_lib.mkdir()
+            cache_dir = root / "cache"
+            cache_dir.mkdir()
+
+            cases = [
+                ("library_mode", {"song": song, "length": 15, "music_mode": "library"}, "1"),
+                ("env_disabled", {"song": song, "length": 15}, "0"),
+                ("allow_online_false", {"song": song, "length": 15, "allow_online_trending": False}, "1"),
+            ]
+            for label, opts, env_val in cases:
+                with self.subTest(case=label):
+                    with patch.dict(os.environ, {"EDITOR_MUSIC_LIBRARY": str(empty_lib), "EDITOR_ONLINE_MUSIC": env_val}, clear=False), \
+                         patch.object(e, "CACHE", cache_dir), \
+                         patch.object(picker, "fetch_trending_audio", side_effect=AssertionError("unexpected online fetch")) as fetch_mock:
+                        with self.assertRaises(e.UserError) as ctx:
+                            e.check_recording(opts)
+                    fetch_mock.assert_not_called()
+                    self.assertEqual(str(ctx.exception), expected_err)
+
+    def test_run_job_applies_library_music_mode_before_check_recording(self):
+        song = "Nle Choppa Beatbox 4"
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            inbox = home / "input"
+            inbox.mkdir()
+            empty_lib = home / "music"
+            empty_lib.mkdir()
+            cache_dir = home / "cache"
+            cache_dir.mkdir()
+            with patch.dict(os.environ, {"EDITOR_MUSIC_LIBRARY": str(empty_lib), "EDITOR_ONLINE_MUSIC": "1"}, clear=False), \
+                 patch.multiple(
+                     e,
+                     WORK=home / "work",
+                     CACHE=cache_dir,
+                     LAST=home / "last",
+                     LIBRARY_DIR=home / "library",
+                     INBOX=inbox,
+                     OUT_DIR=home / "out",
+                     AI_MODE="off",
+                     RUNNING_JOB=home / "running.json",
+                 ), \
+                 patch.object(e, "save_cfg"), \
+                 patch.object(e, "gather_footage", side_effect=AssertionError("should fail before search")) as search_mock, \
+                 patch.object(e, "make_edit", side_effect=AssertionError("should fail before render")) as render_mock, \
+                 patch.object(picker, "fetch_trending_audio", side_effect=AssertionError("library mode must not download online")) as fetch_mock:
+                bot = e.Bot.__new__(e.Bot)
+                bot.cfg = {"chats": {"1": {"ai": False, "inspire": False, "music_mode": "library"}}}
+                bot.current = None
+                bot.pending_opts = {}
+                bot.jobs = queue.Queue()
+                bot.journal = e.JobJournal(home / "jobs.sqlite3")
+                bot.cancel_flag = threading.Event()
+                bot.is_allowed = lambda *a: True
+                bot.send = Mock(return_value={"message_id": 7})
+                bot.call = Mock()
+                bot.edit = Mock(return_value=True)
+
+                bot.handle({"chat": {"id": 1, "type": "private"}, "from": {"id": 1}, "text": f"Aster 15s song: {song}"})
+                bot.run_job(bot.jobs.get_nowait())
+
+            fetch_mock.assert_not_called()
+            search_mock.assert_not_called()
+            render_mock.assert_not_called()
+            self.assertIn("authorized music library", bot.send.call_args.args[1])
+
+    def test_automatic_music_forwards_ytdlp_prefix_and_fetch_trending_fn(self):
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            style = {"_category": "rap", "shot": 0.6, "name": "cinematic"}
+            custom_fn = Mock(return_value=None)
+            base_o = {"inspire": True, "platforms": "all"}
+
+            # Online enabled, no custom fetch_trending_fn -> passes _ytdlp()
+            with patch.dict(os.environ, {"EDITOR_ONLINE_MUSIC": "1"}, clear=False), \
+                 patch.object(e, "research_tracks", return_value={"candidates": []}), \
+                 patch.object(e, "_ytdlp", return_value=["yt-dlp", "--js-runtimes", "deno:C:/deno.exe"]) as ytdlp_mock, \
+                 patch.object(picker, "resolve_automatic_soundtrack", return_value=(None, None)) as resolve_mock:
+                e.automatic_music(dict(base_o), "Subject", style, [], None, 15.0, wd, 1, lambda *a, **k: None)
+            ytdlp_mock.assert_called_once()
+            self.assertEqual(resolve_mock.call_args.kwargs["ytdlp_prefix"], ["yt-dlp", "--js-runtimes", "deno:C:/deno.exe"])
+            self.assertIsNone(resolve_mock.call_args.kwargs["fetch_trending_fn"])
+            self.assertTrue(resolve_mock.call_args.kwargs["allow_online_trending"])
+
+            # Custom _fetch_trending_fn -> forwards fn and skips _ytdlp()
+            with patch.dict(os.environ, {"EDITOR_ONLINE_MUSIC": "1"}, clear=False), \
+                 patch.object(e, "research_tracks", return_value={"candidates": []}), \
+                 patch.object(e, "_ytdlp", side_effect=AssertionError("should not invoke _ytdlp when _fetch_trending_fn set")), \
+                 patch.object(picker, "resolve_automatic_soundtrack", return_value=(None, None)) as resolve_mock:
+                e.automatic_music(dict(base_o, _fetch_trending_fn=custom_fn), "Subject", style, [], None, 15.0, wd, 1, lambda *a, **k: None)
+            self.assertIs(resolve_mock.call_args.kwargs["fetch_trending_fn"], custom_fn)
+            self.assertIsNone(resolve_mock.call_args.kwargs["ytdlp_prefix"])
+
+            # Offline (EDITOR_ONLINE_MUSIC=0) or library mode -> skips _ytdlp()
+            for label, env_val, extra_o in (
+                ("offline", "0", {}),
+                ("library", "1", {"music_mode": "library"}),
+            ):
+                with self.subTest(case=label):
+                    with patch.dict(os.environ, {"EDITOR_ONLINE_MUSIC": env_val}, clear=False), \
+                         patch.object(e, "research_tracks", return_value={"candidates": []}), \
+                         patch.object(e, "_ytdlp", side_effect=AssertionError("should not invoke _ytdlp offline/library")), \
+                         patch.object(picker, "resolve_automatic_soundtrack", return_value=(None, None)) as resolve_mock:
+                        e.automatic_music(dict(base_o, **extra_o), "Subject", style, [], None, 15.0, wd, 1, lambda *a, **k: None)
+                    self.assertIsNone(resolve_mock.call_args.kwargs["ytdlp_prefix"])
 
 
 if __name__ == "__main__":

@@ -972,3 +972,154 @@ class ExactContextCandidateTests(unittest.TestCase):
         ranked=editor.song_sections(mus,4.)
         self.assertEqual([x['start'] for x in ranked],[6.09,6.,0.])
         self.assertEqual(len(set(round(s['start']*sr) for s in ranked)),len(ranked))
+
+
+class OnlineTrendingAudioTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.empty_lib = self.home / "empty-lib"
+        self.empty_lib.mkdir()
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                EDITOR_DATA=str(self.home),
+                EDITOR_MUSIC_LIBRARY=str(self.empty_lib),
+            )
+        )
+
+    def test_fetch_trending_audio_respects_offline_env_and_local_first(self):
+        cand = {
+            "title": "Nle Choppa Beatbox 4",
+            "query": "Nle Choppa Beatbox 4 official audio",
+            "source_url": "https://www.tiktok.com/@edit/video/12345",
+        }
+        for flag in ("0", "false", "no", "off", "OFF"):
+            with self.subTest(flag=flag), patch.dict(os.environ, EDITOR_ONLINE_MUSIC=flag), patch.object(
+                picker.subprocess, "run", side_effect=AssertionError("must not invoke yt-dlp offline")
+            ):
+                self.assertIsNone(picker.fetch_trending_audio(cand, self.home))
+
+        # Local authorized library match is returned immediately without calling yt-dlp
+        local_file = self.empty_lib / "Nle Choppa Beatbox 4.wav"
+        local_file.write_bytes(b"local authorized audio")
+        with patch.dict(os.environ, EDITOR_ONLINE_MUSIC="1"), patch.object(
+            picker.subprocess, "run", side_effect=AssertionError("must not download when already local")
+        ):
+            self.assertEqual(picker.fetch_trending_audio(cand, self.home), local_file)
+
+    def test_fetch_trending_audio_downloads_via_ytdlp_and_caches_by_digest(self):
+        cand = {
+            "title": "Nle Choppa Beatbox 4",
+            "query": "Nle Choppa Beatbox 4 official audio",
+            "source_url": "https://www.tiktok.com/@edit/video/12345",
+        }
+        expected_digest = hashlib.sha256(picker.normal_name(cand["title"]).encode("utf-8")).hexdigest()[:16]
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            target = cmd[-1]
+            out_tmpl = cmd[cmd.index("-o") + 1]
+            if target.startswith("ytsearch3:"):
+                out_file = Path(out_tmpl.replace("%(ext)s", "m4a"))
+                out_file.write_bytes(b"FAKE_M4A_AUDIO_PAYLOAD_" * 100)
+                # yt-dlp returns 101 when --max-downloads 1 completes
+                return subprocess.CompletedProcess(cmd, 101, stdout=b"", stderr=b"")
+            return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"tiktok blocked")
+
+        with patch.dict(os.environ, EDITOR_ONLINE_MUSIC="1"), patch.object(
+            picker.subprocess, "run", side_effect=fake_run
+        ):
+            fetched = picker.fetch_trending_audio(cand, self.home, ytdlp_prefix=["mock-ytdlp"], timeout=30)
+            self.assertIsNotNone(fetched)
+            self.assertTrue(fetched.is_file())
+            self.assertEqual(fetched.parent, self.home / "trending_audio")
+            self.assertEqual(fetched.name, f"{expected_digest}.m4a")
+            self.assertGreater(fetched.stat().st_size, 1024)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][-1], cand["source_url"])
+            self.assertEqual(calls[1][-1], f"ytsearch3:{cand['query']}")
+            for flag in ("-f", "bestaudio/ba", "-x", "--audio-format", "m4a",
+                         "--no-playlist", "--max-downloads", "1", "--max-filesize", "25M",
+                         "--no-part", "--no-warnings"):
+                self.assertIn(flag, calls[1])
+
+            # Second call hits trending_audio cache by digest without invoking yt-dlp
+            cached = picker.fetch_trending_audio(cand, self.home, ytdlp_prefix=["mock-ytdlp"], timeout=30)
+            self.assertEqual(cached, fetched)
+            self.assertEqual(len(calls), 2)
+
+        # Files <= 1024 bytes are rejected and not cached
+        tiny_cand = {"title": "Corrupt Tiny Track"}
+        def fake_tiny(cmd, **kw):
+            out_tmpl = cmd[cmd.index("-o") + 1]
+            Path(out_tmpl.replace("%(ext)s", "m4a")).write_bytes(b"tiny")
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+        with patch.dict(os.environ, EDITOR_ONLINE_MUSIC="1"), patch.object(
+            picker.subprocess, "run", side_effect=fake_tiny
+        ):
+            self.assertIsNone(picker.fetch_trending_audio(tiny_cand, self.home, ytdlp_prefix=["mock-ytdlp"]))
+
+    def test_resolve_automatic_soundtrack_trending_beats_originals_fallback_and_respects_offline(self):
+        import numpy as np
+        cache_dir = self.home / "cache"
+        cache_dir.mkdir()
+        originals = self.home / "Tracks"
+        originals.mkdir()
+        orig_track = originals / "Breakaway.flac"
+        orig_track.write_bytes(b"bundled original recording bytes" * 80)
+        orig_track.with_suffix(".flac.json").write_text(
+            json.dumps(dict(title="Breakaway", artist="EditorAI Originals",
+                            tags=["phonk", "trap", "sports", "impact", "football"])),
+            encoding="utf-8",
+        )
+        edit_dna = {
+            "dominant_style": "hard_phonk",
+            "top_performers": [
+                {"platform": "tiktok", "url": "https://www.tiktok.com/@e/video/1",
+                 "song": "NLE Choppa - Beatbox 4", "views": 2_000_000, "likes": 250_000},
+                {"platform": "instagram", "url": "https://www.instagram.com/reel/2/",
+                 "song": "NLE Choppa - Beatbox 4", "views": 1_200_000, "likes": 150_000},
+            ],
+        }
+
+        def fake_ytdlp(cmd, **kw):
+            out_tmpl = cmd[cmd.index("-o") + 1]
+            Path(out_tmpl.replace("%(ext)s", "m4a")).write_bytes(b"TRENDING_AUDIO_BYTES_" * 120)
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+        def fake_prepare(path, seconds):
+            en = np.concatenate([np.full(200, 0.2), np.full(600, 0.85)])
+            return dict(path=str(path), dur=10.0, bpm=140.0, rms=[-14.0] * 20, drop_abs=2.0,
+                        acc=dict(energy=en, bass=en * 0.9))
+
+        def fake_fit(mus, seconds, energy, style):
+            return 1.6, dict(start=0.0, why="drop")
+
+        # Online enabled: downloaded trending song beats bundled EDITOR_ORIGINALS_LIBRARY & starter
+        with patch.dict(os.environ, EDITOR_MUSIC_LIBRARY="", EDITOR_ORIGINALS_LIBRARY=str(originals),
+                        EDITOR_ONLINE_MUSIC="1"), patch.object(picker.subprocess, "run", side_effect=fake_ytdlp):
+            mus, sound = picker.resolve_automatic_soundtrack(
+                cache_dir, self.home, "Ronaldo football phonk edit", 0.85, None, [], 6.0, [], True,
+                fake_prepare, fake_fit, None, lambda *_: None, 1,
+                category="football", edit_dna=edit_dna, ytdlp_prefix=["mock-ytdlp"],
+            )
+        self.assertIsNotNone(mus)
+        self.assertEqual(sound["source"], picker.TRENDING_AUDIO_SOURCE)
+        self.assertEqual(sound["title"], "NLE Choppa - Beatbox 4")
+        self.assertFalse(sound["generated"])
+
+        # Offline (EDITOR_ONLINE_MUSIC=0): never invokes yt-dlp and uses bundled originals
+        with patch.dict(os.environ, EDITOR_MUSIC_LIBRARY="", EDITOR_ORIGINALS_LIBRARY=str(originals),
+                        EDITOR_ONLINE_MUSIC="0"), patch.object(
+            picker.subprocess, "run", side_effect=AssertionError("must not download offline")
+        ):
+            mus_off, sound_off = picker.resolve_automatic_soundtrack(
+                cache_dir, self.home, "Ronaldo football phonk edit", 0.85, None, [], 6.0, [], True,
+                fake_prepare, fake_fit, None, lambda *_: None, 1,
+                category="football", edit_dna=edit_dna, ytdlp_prefix=["mock-ytdlp"],
+            )
+        self.assertIsNotNone(mus_off)
+        self.assertEqual(sound_off["title"], "Breakaway")
+        self.assertEqual(sound_off["source"], "authorized local library")

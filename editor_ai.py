@@ -17061,6 +17061,12 @@ def automatic_music(o,topic,style,ans,insp,L,wd,seed,progress):
         brief+=" "+style_learning.music_hint((insp or {}).get("style_learning") or {},category)
     def fit_track(mus, L, footage_energy=0.5, style=None):
         return track_fit(mus,L,footage_energy,dict(style or {},creative=o.get("_creative")))
+    allow_online = bool(o.get("allow_online_trending", True) and o.get("music_mode") != "library")
+    ytdlp_prefix = (
+        _ytdlp()
+        if (o.get("inspire") and allow_online and picker._online_music_enabled() and not o.get("_fetch_trending_fn"))
+        else None
+    )
     mus,sound=picker.resolve_automatic_soundtrack(CACHE,wd,brief,energy,(insp or {}).get("bpm"),trends,L,
         o.get("avoid_sounds") or [],o["inspire"],lambda path,seconds:prepare_music(path,seconds,max_seconds=240),fit_track,
         {"rate":1/max(.1,style["shot"]),"require_metered":bool(o.get("style_profile")),
@@ -17069,7 +17075,9 @@ def automatic_music(o,topic,style,ans,insp,L,wd,seed,progress):
         named_song=o.get("song"),nomusic=bool(o.get("original")),category=category,
         style_hint=o.get("preset") or style.get("name"),
         edit_dna=(insp or {}).get("edit_dna") or o.get("_edit_dna"),
-        allow_online_trending=bool(o.get("allow_online_trending", True) and o.get("music_mode")!="library"))
+        allow_online_trending=allow_online,
+        fetch_trending_fn=o.get("_fetch_trending_fn"),
+        ytdlp_prefix=ytdlp_prefix)
     if mus and sound:
         apply_ranked_music_window(mus,L,sound["section"],sound)
         sound["trend_matches"]=len(trends)
@@ -17178,7 +17186,12 @@ def check_recording(opts, path=None, progress=None):
         return None
     if progress:
         progress("Checking the requested recording before searching for footage…", stage=True)
-    named=None if path else fetch_song(opts["song"])
+    allow_online_song = bool(
+        opts.get("allow_online_trending", True)
+        and opts.get("music_mode") != "library"
+        and os.getenv("EDITOR_ONLINE_MUSIC", "1").strip().lower() not in ("0", "off", "false", "no")
+    )
+    named = None if path else fetch_song(opts["song"], progress, allow_online=allow_online_song)
     file=Path(path or named["path"])
     length=float(opts.get("length") or DEFAULTS["length"])
     try:
@@ -17231,6 +17244,8 @@ def make_edit(srcs,opts,progress,wd,seed=0,meta_title="",music_path=None,out_pat
             allowed=list(music_library())
             # Uploaded templates live in the authorized local template library.
             allowed.extend(str(p) for p in TEMPLATES_DIR.glob("*.mp4") if p.is_file())
+            if recording and recording.get("file"):
+                allowed.append(str(recording["file"]))
             settings={k:v for k,v in os.environ.items() if k.startswith("EDITOR_")}
             # Only the hash of these settings is retained in the checkpoint.
             store=checkpoints.CandidateStore(cp,request,wd,srcs,opts,seed,meta_title,music_path,allowed,settings)
@@ -17660,9 +17675,9 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
         progress(f"🎵 Getting your song: “{o['song']}”…", stage=True)
         try:
             allow_online_song = bool(
-                o.get("allow_online_trending", False)
+                o.get("allow_online_trending", True)
                 and o.get("music_mode") != "library"
-                and os.getenv("EDITOR_ONLINE_MUSIC", "0").strip().lower() not in ("0", "off", "false")
+                and os.getenv("EDITOR_ONLINE_MUSIC", "1").strip().lower() not in ("0", "off", "false", "no")
             )
             named = fetch_song(o["song"], progress, allow_online=allow_online_song)
         except (UserError,subprocess.TimeoutExpired):
@@ -17807,7 +17822,7 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
             sound = {"title": tmpl["name"], "source": "template"}
     elif named:
         progress("🎵 Finding the beat in your song…", stage=True)
-        music = recording_copy(checked)
+        music = recording_copy(checked) if checked else prepare_music(named["path"], L)
         sound = named
     elif music_path:
         progress("🎵 Finding the beat in your music…", stage=True)
@@ -19132,6 +19147,10 @@ def fetch_song(song, progress=None, allow_variant=None, *, allow_online=False):
             except OSError:
                 fid = ""
             return dict(title=song, artist="", path=str(fetched), source="named", song=song, id=fid)
+        raise UserError(
+            f"I couldn't find or download “{song}” (checked local library and online search). "
+            "Upload the audio file in Telegram or try another song name."
+        )
     raise UserError(f"I couldn't find the exact recording “{song}” in your authorized music library. Upload it or add it to the library.")
 
 
@@ -21784,6 +21803,11 @@ class Bot:
             explicit_song=opts.get("song")
             if prefs.get("music_mode")=="nomusic" and not explicit_song:
                 opts["original"]=True
+            if prefs.get("music_mode") == "library":
+                opts["music_mode"] = "library"
+                opts["allow_online_trending"] = False
+            elif prefs.get("music_mode"):
+                opts["music_mode"] = prefs["music_mode"]
             if not opts.get("song") and prefs.get("song") and not opts.get("original"):
                 opts["song"] = prefs["song"]                     # the song you set with /song
                 if prefs.get("song_at") is not None and "song_from" not in opts:

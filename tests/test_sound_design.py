@@ -457,7 +457,7 @@ class TrendingEditMusicTests(unittest.TestCase):
         library=self.home/"authorized"
         library.mkdir()
         candidate={"title":"Test Artist - Test Song"}
-        with patch.dict(os.environ,EDITOR_MUSIC_LIBRARY=str(library)), patch("subprocess.run",side_effect=AssertionError):
+        with patch.dict(os.environ,EDITOR_MUSIC_LIBRARY=str(library),EDITOR_ONLINE_MUSIC="0"), patch("subprocess.run",side_effect=AssertionError):
             self.assertIsNone(picker.fetch_trending_audio(candidate,self.home))
             (library/"Test Artist - Test Song slowed.wav").write_bytes(b"variant")
             self.assertIsNone(picker.fetch_trending_audio(candidate,self.home))

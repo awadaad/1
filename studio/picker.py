@@ -1,4 +1,4 @@
-"""Authorized local music audition and excerpt ranking (no external audio acquisition)."""
+"""Music audition, excerpt ranking, and optional online trending audio resolution."""
 import hashlib
 from functools import lru_cache
 import unicodedata
@@ -7,6 +7,9 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
+import sys
+import tempfile
 import time
 import random
 import subprocess
@@ -20,7 +23,7 @@ GENRES=('phonk','trap','electronic','techno','hip hop','orchestral','cinematic',
 
 STARTER_FALLBACK_SOURCE = "generated starter beat"
 STARTER_FALLBACK_LABEL = "generated starter beat — add MP3s to music-library for your own songs"
-TRENDING_AUDIO_SOURCE = "authorized library · trending edit match"
+TRENDING_AUDIO_SOURCE = "trending edit research"
 
 
 def direction(brief, motion, reference_bpm, trends):
@@ -364,12 +367,14 @@ def audition(items,profile,trends,seconds,avoid,prepare,fit,style):
             tag_match=len(set(normal_name(context).split()).intersection(profile.get('intent_tags',())))
             fit_tag=min(.85,tag_match*.28)
             taste=preference_fit(item,style.get("music_preferences"))
-            # A credit match earns a small bounded preference. It cannot
-            # rescue bad timing, silence, or a poor fit to the actual brief.
+            # A trending/credit match earns a bounded preference so real viral
+            # songs without genre keywords in their filename can compete fairly
+            # against tagged library tracks, while still losing to a much better
+            # musical fit or a recent-use avoid penalty (-1.5).
             credit=0.
             if item.get("source")==TRENDING_AUDIO_SOURCE:
                 support=min(3,len(set(item.get("platforms") or ())))
-                credit=min(.34,.04*min(4,item.get("uses",0))+.06*support)
+                credit=min(1.35,.65+.12*min(4,item.get("uses",0))+.12*support)
             evidence_bonus=max(credit,trend_fit(context,trends))
             value=quality+affinity+fit_tag+evidence_bonus-delta/55+taste
             if not math.isfinite(value):
@@ -820,13 +825,144 @@ def rank_trending_songs_from_edits(
     return ranked[:max(1, int(limit))]
 
 
-def fetch_trending_audio(candidate, cache, **_):
-    """Match a public title to an existing authorized recording. Never retrieve media by title."""
-    try:
-        match = exact_named(library_path(cache),candidate["title"])
-    except (ValueError, KeyError, TypeError, OSError):
+def _resolve_ytdlp_prefix(ytdlp_prefix=None):
+    if ytdlp_prefix:
+        return list(ytdlp_prefix)
+    exe = shutil.which("yt-dlp")
+    if exe:
+        return [exe]
+    return [sys.executable, "-m", "yt_dlp"]
+
+
+def _remaining_timeout(timeout, deadline):
+    t = float(timeout)
+    if deadline is None:
+        return max(1.0, t)
+    rem = float(deadline) - time.monotonic()
+    if rem <= 0.5:
+        return 0.0
+    return min(t, rem)
+
+
+def fetch_trending_audio(
+    candidate,
+    cache_dir,
+    *,
+    ytdlp_prefix=None,
+    timeout=90,
+    deadline=None,
+):
+    """Fetch audio for a ranked trending or named song candidate, caching by digest.
+
+    1. Checks local ``library_path(cache_root)`` via ``exact_named`` (zero download).
+    2. Checks ``<cache_root>/trending_audio/<digest>.*`` cache.
+    3. If ``EDITOR_ONLINE_MUSIC`` is disabled (0/false/no/off), returns ``None``.
+    4. Downloads audio-only via ``yt-dlp`` (``bestaudio/ba`` -> ``.m4a``) with strict
+       timeout and ``--max-filesize 25M``, verifies ``> 1024`` bytes, and atomically
+       moves into the cache.
+    """
+    if not isinstance(candidate, dict):
         return None
-    return match[0] if match else None
+
+    title = _clean_song_title(candidate.get("title") or "")
+    source_url = candidate.get("source_url")
+    if isinstance(source_url, str):
+        source_url = source_url.strip()
+        if not re.match(r"^https?://", source_url, re.I):
+            source_url = None
+    else:
+        source_url = None
+    query = _clean_song_title(candidate.get("query") or "") or (f"{title} official audio" if title else "")
+    if not title and not source_url and not query:
+        return None
+
+    cache_root = Path(cache_dir)
+    # 1. Check authorized local music-library first (zero download if already local)
+    if title:
+        try:
+            local_hit = exact_named(library_path(cache_root), title)
+            if local_hit is not None and Path(local_hit[0]).is_file():
+                return Path(local_hit[0])
+        except ValueError:
+            return None
+        except OSError:
+            pass
+
+    # 2. Check trending_audio cache by deterministic key hash
+    cache_key_src = normal_name(title) or (source_url or query).casefold()
+    digest = hashlib.sha256(cache_key_src.encode("utf-8")).hexdigest()[:16]
+    trending_dir = cache_root / "trending_audio"
+    if trending_dir.is_dir():
+        for ext in (".m4a", ".mp3", ".wav", ".opus", ".ogg", ".flac", ".aac", ".aiff"):
+            cached = trending_dir / f"{digest}{ext}"
+            try:
+                if cached.is_file() and cached.stat().st_size > 1024:
+                    return cached
+            except OSError:
+                continue
+
+    # 3. Respect offline opt-out (EDITOR_ONLINE_MUSIC=0/false/no/off)
+    if not _online_music_enabled():
+        return None
+    if _remaining_timeout(timeout, deadline) <= 0.0:
+        return None
+
+    # 4. Download audio-only via yt-dlp
+    trending_dir.mkdir(parents=True, exist_ok=True)
+    prefix = _resolve_ytdlp_prefix(ytdlp_prefix)
+
+    targets = []
+    if source_url:
+        targets.append(source_url)
+    if query:
+        targets.append(f"ytsearch3:{query}")
+
+    for target in targets:
+        rem = _remaining_timeout(timeout, deadline)
+        if rem <= 0.0:
+            return None
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f"trend_{digest}_", dir=str(trending_dir)))
+        try:
+            out_tmpl = str(tmp_dir / "track.%(ext)s")
+            cmd = [
+                *prefix,
+                "-f", "bestaudio/ba",
+                "-x", "--audio-format", "m4a",
+                "--no-playlist",
+                "--max-downloads", "1",
+                "--max-filesize", "25M",
+                "--no-part",
+                "--no-warnings",
+                "-o", out_tmpl,
+                target,
+            ]
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=max(2.0, rem),
+                check=False,
+            )
+            # Find any downloaded audio file (even if yt-dlp exited 101 due to --max-downloads)
+            audio_files = [
+                p for p in sorted(tmp_dir.iterdir())
+                if p.is_file() and p.suffix.casefold() in AUDIO_EXT and p.stat().st_size > 1024
+            ]
+            if audio_files:
+                src_file = audio_files[0]
+                dest = trending_dir / f"{digest}{src_file.suffix.casefold()}"
+                try:
+                    os.replace(str(src_file), str(dest))
+                except OSError:
+                    shutil.copy2(str(src_file), str(dest))
+                if dest.is_file() and dest.stat().st_size > 1024:
+                    return dest
+            _ = proc.returncode
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    return None
 
 
 def resolve_automatic_soundtrack(
@@ -898,7 +1034,7 @@ def resolve_automatic_soundtrack(
         top_candidates = ranked_trending[:4]
         if top_candidates:
             if progress:
-                progress(f"Checking {len(top_candidates)} public recording credits against your music library.")
+                progress(f"Auditioning top {len(top_candidates)} trending song(s) from real social edits.")
             fetcher = fetch_trending_fn or (
                 lambda cand, cdir: fetch_trending_audio(
                     cand, cdir, ytdlp_prefix=ytdlp_prefix, deadline=deadline,
@@ -943,19 +1079,53 @@ def resolve_automatic_soundtrack(
                 }
                 fetched_items.append((path, item))
 
-    rows = inventory(library_path(cache))
-    if rows or fetched_items:
+    lib_root = library_path(cache)
+    originals_env = os.getenv("EDITOR_ORIGINALS_LIBRARY")
+    using_originals = bool(
+        not os.getenv("EDITOR_MUSIC_LIBRARY")
+        and originals_env
+        and lib_root == Path(originals_env)
+    )
+    credited_for_pool = fetched_items
+    if fetched_items and using_originals:
+        # When the owner has no personal music-library (only bundled originals fallback),
+        # let real downloaded trending songs audition first so they win over bundled tracks.
         mus, sound = pick(
             cache, wd, brief, motion, ref_bpm, trends or [], seconds, avoid or [], online,
             prepare, fit, style, progress, seed, exclude_ids=exclude_ids,
-            credited=fetched_items,library=rows,
+            credited=fetched_items, library=[],
+        )
+        if mus is not None and sound is not None:
+            segment=dict(mus,start=sound["section"],L=seconds)
+            sound["vibe"]=classify_song_vibe(segment,title=sound.get("title",""),tags=sound.get("tags") or ())
+            sound["generated"]=False
+            plat_txt="/".join(sound.get("platforms") or ()) or "social edits"
+            progress(
+                f"Selected trending song: {sound['title']} "
+                f"({sound.get('uses', 1)} edit(s) on {plat_txt}, "
+                f"after comparing {len(sound.get('auditions') or ())} audition(s))."
+            )
+            return mus, sound
+        credited_for_pool = ()
+
+    rows = inventory(lib_root)
+    if rows or credited_for_pool:
+        mus, sound = pick(
+            cache, wd, brief, motion, ref_bpm, trends or [], seconds, avoid or [], online,
+            prepare, fit, style, progress, seed, exclude_ids=exclude_ids,
+            credited=credited_for_pool,library=rows,
         )
         if mus is not None and sound is not None:
             segment=dict(mus,start=sound["section"],L=seconds)
             sound["vibe"]=classify_song_vibe(segment,title=sound.get("title",""),tags=sound.get("tags") or ())
             if sound["source"]==TRENDING_AUDIO_SOURCE:
                 sound["generated"]=False
-                progress(f"Selected a matching library recording after comparing {len(sound['auditions'])} auditions.")
+                plat_txt="/".join(sound.get("platforms") or ()) or "social edits"
+                progress(
+                    f"Selected trending song: {sound['title']} "
+                    f"({sound.get('uses', 1)} edit(s) on {plat_txt}, "
+                    f"after comparing {len(sound.get('auditions') or ())} audition(s))."
+                )
             return mus, sound
         if rows and not fallback_when_unusable:
             return None, None
