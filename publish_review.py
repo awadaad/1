@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parent
 REPO = 'awadaad/lplplwok'
 URL = 'https://github.com/' + REPO + '.git'
 FILES = set("""
-.gitattributes START_HERE.md install_face_tools.bat studio/campaign.py studio/music_research.py studio/social_sources.py studio/social_web.py studio/style_learning.py studio/treatments.py studio/audition.py studio/outcomes.py tests/audio_fixture.py tests/test_audition.py tests/test_automatic_director.py tests/test_music_research.py tests/test_social_web.py tests/test_style_learning.py studio/edit_styles.py studio/fx_engine.py studio/flow_engine.py studio/sound_design.py studio/telegram_ux.py tests/test_telegram_ux.py tests/test_flow_engine.py
+.gitattributes START_HERE.md install_face_tools.bat studio/brief.py studio/campaign.py studio/music_research.py studio/social_sources.py studio/social_web.py studio/style_learning.py studio/treatments.py studio/audition.py studio/outcomes.py tests/audio_fixture.py tests/test_audition.py tests/test_automatic_director.py tests/test_brief.py tests/test_music_research.py tests/test_social_web.py tests/test_style_learning.py studio/edit_styles.py studio/fx_engine.py studio/flow_engine.py studio/sound_design.py studio/telegram_ux.py tests/test_telegram_ux.py tests/test_flow_engine.py
+check_providers.py subject_probe.py
 tests/test_social_sources.py tests/test_edit_styles.py tests/test_fx_engine.py tests/test_sound_design.py tests/test_infra_fixes.py tests/test_integration_e2e.py
 CRITIC_COLOR_SHOTS.md FACTUAL_RENDER_PICTURE.md tests/test_critic_color_shots.py tests/test_factual_render_picture.py
 PERMISSIONED_REFERENCE_EVIDENCE.md tests/test_grounded_anchor_repair.py

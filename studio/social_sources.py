@@ -1344,6 +1344,7 @@ def prioritize_platforms(
 
     cat = str(category or "other").strip().casefold()
     brief = _AUDIO_TAIL_RE.split(str(brief or ""), maxsplit=1)[0]
+    brief = re.sub(r"(?i)\b(?:song|music|sound|audio|nummer|liedje|muziek)\s*[:=].*$", "", brief).strip()
     brief = re.sub(r"\b(?:no|without|avoid|exclude|skip)\s+(?:any\s+)?(?:documentary|documentaries|interviews?|podcasts?)\b",
                    "", brief, flags=re.I)
     text = f"{subject} {brief} {cat}".casefold()
@@ -1353,12 +1354,12 @@ def prioritize_platforms(
     if re.search(r"\b(?:documentary|documentaries|interviews?|podcasts?)\b", brief, re.I):
         order = ["youtube", "tiktok", "instagram"]
     elif cat in ("car", "automotive", "luxury", "fashion", "model", "beauty", "travel", "gym", "fitness", "product", "architecture", "food") or re.search(
-        r"\b(bmw|mercedes|porsche|ferrari|lamborghini|gt3|gtr|supra|supercar|car|drift|luxury|watch|fashion|model|aesthetic|fitness|gym)\b",
+        r"\b(bmw|mercedes|porsche|ferrari|lamborghini|gt3|gtr|supra|supercar|car|drift|luxury|watch|timepiece|fashion|model|aesthetic|fitness|gym|travel|beauty|skincare|serum|perfume)\b",
         text,
     ):
         order = ["instagram", "tiktok", "youtube"]
     elif cat in ("film", "movie", "tv", "documentary", "history", "gaming", "tech", "technology", "podcast", "interview") or re.search(
-        r"\b(movie|film|scene|series|show|trailer|documentary|interview|podcast|speech|historical|gameplay|esports)\b",
+        r"\b(movie|film|scene|series|show|trailer|documentary|interview|podcast|speech|historical|gameplay|gaming|esports|tech|technology|gadget|chip)\b",
         text,
     ):
         order = ["youtube", "tiktok", "instagram"]
@@ -1368,6 +1369,7 @@ def prioritize_platforms(
     ):
         order = ["tiktok", "youtube", "instagram"]
     else:
+        # Default fallback order: TikTok -> YouTube -> Instagram
         order = ["tiktok", "youtube", "instagram"]
 
     # Explicit platform hint in the brief bumps that platform to #1 while keeping all 3.

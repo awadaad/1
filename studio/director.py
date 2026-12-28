@@ -154,7 +154,7 @@ def refine_subject(original, candidate, ask):
     words = candidate.split()
     if len(words) < 2:
         return None
-    data = json.dumps(dict(request=original[:240], initial_subject=candidate[:120]),
+    data = json.dumps(dict(request=original[:4096], initial_subject=candidate[:120]),
                       ensure_ascii=True, separators=(",", ":"))
     first = ("Identify the exact subject and any trailing style words in the initial subject. "
              "Return JSON with exactly subject and descriptor, both strings. "
@@ -1647,7 +1647,7 @@ class AIDirectorOrchestrator:
             payload = dict(
                 subject=str(subject or ""),
                 category=str(category or ""),
-                brief=str(brief or "")[:320],
+                brief=str(brief or "")[:4096],
                 song_title=str(song_title or ""),
                 song_vibe=sv,
                 top_reference_dna=dict(

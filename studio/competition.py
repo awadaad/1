@@ -2,7 +2,7 @@
 import hashlib
 import json
 import math
-from . import score as soundtrack, critic, director, creative_status, references, picker
+from . import score as soundtrack, critic, director, creative_status, references, picker, brief as brief_mod
 from .speech import Cancelled
 from .analysis_memo import AnalysisMemo
 import os
@@ -228,9 +228,20 @@ def inspect_render(result):
                 lufs=qc.get('lufs'), true_peak=qc.get('tp'))
     if result.get("creative_plan"):
         try:
-            measured["editorial"]=critic.editorial_review(frames,fps,measured["watch"],result["creative_plan"])
+            cp_plan = dict(result["creative_plan"])
+            if result.get("_brief_meta") and result["_brief_meta"].get("hold_start_t") is not None:
+                fh_dur = max(0.0, float(result.get("duration") or 0.0) - float(result["_brief_meta"]["hold_start_t"]))
+                cp_plan["brand_hold_s"] = max(float(cp_plan.get("brand_hold_s") or 0.0), fh_dur)
+            measured["editorial"]=critic.editorial_review(frames,fps,measured["watch"],cp_plan)
         except (ValueError,TypeError,ArithmeticError,KeyError,IndexError):
             measured["editorial"]=None
+    if result.get("_brief"):
+        try:
+            measured["brief_adherence"] = brief_mod.verify_render_against_brief(
+                result, frames, samples, fps, result.get("_brief")
+            )
+        except (ValueError,TypeError,ArithmeticError,KeyError,IndexError):
+            measured["brief_adherence"] = None
     if required_story is not None:
         explicit_order=required_story["chronology_requested"]
         # The separate explicit chronology tier avoids rewarding verified
@@ -273,15 +284,23 @@ def review_cost(metrics):
 def rank(m):
     f = m['faults_s']
     audio_fault=int(bool(m['silent']) != bool(m.get('intentional_silence')))
+    brief_missed = int(((m.get("brief_adherence") or {}).get("summary") or {}).get("missed", 0))
     return (audio_fault + int(m['av_length_gap_s']>.08) + int(m['video_error_s']>.08),
             len(f['black']) + len(f['frozen']), int(m['over_full_scale']>0),
             int(m.get("chronology_tier",0)),
-            int(m.get("required_story_rank",m.get("story_lost",0))), len(f['flashcut']) + len(f['repeat']), len(f['soft']),
+            int(m.get("required_story_rank",m.get("story_lost",0))) + brief_missed, len(f['flashcut']) + len(f['repeat']), len(f['soft']),
             float(m.get("freeze_duration",0.)), round(sum(b-a for a,b in m['near_static_s']),2))
 
 
 def preserves_required_story(before, after):
-    """A repair cannot trade actual required evidence for missing evidence."""
+    """A repair cannot trade actual required evidence or brief adherence for regressions."""
+    old_ba = before.get("brief_adherence")
+    if isinstance(old_ba, dict):
+        new_ba = after.get("brief_adherence")
+        if not isinstance(new_ba, dict):
+            return False
+        if int((new_ba.get("summary") or {}).get("missed", 0)) > int((old_ba.get("summary") or {}).get("missed", 0)):
+            return False
     old=before.get("required_story_evidence")
     if not isinstance(old,dict):
         return True
@@ -814,7 +833,7 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
     opts = opts or {}
     intent = opts.get("intent", "")
     brief = dict(subject=opts.get("topic") or meta_title, intent=intent,
-                 instructions=opts.get("_music_brief", "")[:500])
+                 instructions=str(opts.get("_music_brief") or ""))
     requirement=director.story_brief_requirements(brief["instructions"])
     enabled = opts.get("ai", True) and os.getenv("EDITOR_AI") != "off"
     configured=os.getenv('EDITOR_CANDIDATES')
@@ -1159,6 +1178,8 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
                 preview = best["_preview"](best["path"])
                 verify_preview(dest, preview, old)
                 best["preview"] = str(preview)
+                if isinstance(old.get("brief_adherence"), dict):
+                    old["brief_adherence"]["preview_verified"] = True
                 info["preview_delivery"] = dict(status="preserved selected HQ audio and clock")
             except Cancelled:
                 raise
@@ -1182,7 +1203,9 @@ def compete(render, ask, cache, out_dir, srcs, opts, progress, wd, seed=0,
                     raise PreviewUnavailable(f"Telegram preview failed verification. HQ edit saved locally: {dest}") from None
             with db:
                 db.execute("UPDATE trials SET report=? WHERE job=? AND trial=?",(json.dumps(info,default=float),job,winner))
-        for key in ('_reference','_revise','_preview','_music_path','_direction_attempted','_text_attempted','_text_suggestion','_motion_sheet','_sequence_sheet','_sequence_review','_color_review_sheet','_color_review','_story_requirement','_decoded_master_signature'):
+        if isinstance(report[winner]['metrics'].get('brief_adherence'), dict):
+            best["brief_adherence"] = report[winner]['metrics']['brief_adherence']
+        for key in ('_reference','_revise','_preview','_music_path','_direction_attempted','_text_attempted','_text_suggestion','_motion_sheet','_sequence_sheet','_sequence_review','_color_review_sheet','_color_review','_story_requirement','_decoded_master_signature','_brief'):
             best.pop(key,None)
         best.update(path=str(dest), competition=dict(job=job,winner=winner,trials=len(report),
                     metrics=report[winner]['metrics'], failed_trial=failed_trials[-1] if failed_trials else None,

@@ -2277,7 +2277,7 @@ def build_pro_director_prompt(
         },
         "context": {
             "subject": ctx.get("subject", rt.get("subject", "")),
-            "brief": str(ctx.get("brief", ""))[:320],
+            "brief": str(ctx.get("brief", ""))[:4096],
             "category": ctx.get("category", rt.get("category", "")),
             "duration_s": ctx.get("duration_s", ctx.get("duration")),
             "drop_t": ctx.get("drop_t"),
@@ -3136,7 +3136,7 @@ def synthesize_custom_style(
         payload = {
             "subject": str(subject or ""),
             "category": str(category or ""),
-            "brief": str(brief or "")[:320],
+            "brief": str(brief or "")[:4096],
             "song_title": effective_title,
             "song_vibe": vibe,
             "measured_references": {

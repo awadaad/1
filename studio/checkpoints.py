@@ -12,7 +12,8 @@ RESULT_FIELDS=frozenset(("ai","ai_notes","competition","degraded","creative_evid
     "footage","h","hashtags","identity","language","mode","moments","music","pace","palette","path",
     "preview","qc","research","review","sheet","shots","sound","style_name","title","transitions",
     "videos_used","viewers","w","creative_plan","blueprint","style_decision","director_critique",
-    "restraint_report","creative_category","taste_subject","subject_context","creative_direction","story","story_alignment","chronology","source_review","effect_plan"))
+    "restraint_report","creative_category","taste_subject","subject_context","creative_direction","story","story_alignment","chronology","source_review","effect_plan",
+    "brief_version","brief_sha256","brief_adherence","_brief_meta"))
 
 
 def valid_id(value):
@@ -22,8 +23,9 @@ def valid_id(value):
 def request_key(job):
     payload={k:job.get(k) for k in ("_queue_id","chat","text","items","paths","seed")}
     # Preserve the old key for jobs queued by pre-snapshot releases. New
-    # renders must never reuse checkpoints made for different saved settings.
-    for key in ("settings_snapshot","remake_context"):
+    # renders must never reuse checkpoints made for different saved settings
+    # or different structured brief versions/contents.
+    for key in ("settings_snapshot","remake_context","brief_version","brief"):
         if key in job:
             payload[key]=job[key]
     return hashlib.sha256(json.dumps(payload,sort_keys=True,ensure_ascii=True,separators=(",",":")).encode()).hexdigest()
@@ -136,7 +138,7 @@ def preserve_sources(paths,job_source_root,destination):
 
 CANDIDATE_FIELDS=RESULT_FIELDS | frozenset(("fps","timeline","subject_context","creative_direction",
     "_direction_attempted","_text_attempted","_text_suggestion","_music_path","rhythm_contrast",
-    "story_before_repair","shot_repairs","intentional_silence","hook"))
+    "story_before_repair","shot_repairs","intentional_silence","hook","_brief"))
 
 
 class CandidateStore:

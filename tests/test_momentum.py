@@ -144,7 +144,9 @@ class BriefTests(unittest.TestCase):
             self.assertEqual(classify(opts), ('performance', 'occupation'))
             opts.pop('facts')
             self.assertEqual(classify(opts, ['Rap set', 'Rap battle']), ('rap', 'title consensus'))
+            # Song titles must never leak into visual subject classification; explicit hooks still classify.
             self.assertEqual(classify(opts, ['Rap set', 'Rap set!']), ('other', 'insufficient evidence'))
+            self.assertEqual(classify(dict(name=name, hook='Football highlights'), ['Rap set', 'Rap set!']), ('football', 'visual hook'))
             self.assertEqual(classify(dict(name=name), ['Rap show', 'Rap show 2', 'NBA play', 'NBA goals']),
                              ('other', 'insufficient evidence'))
 

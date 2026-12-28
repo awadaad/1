@@ -31,7 +31,7 @@ if hasattr(sys.stdout,"reconfigure"):
     sys.stdout.reconfigure(errors="backslashreplace")
 
 import numpy as np
-from studio import campaign, composition, sections, music_research, picker, timing, tracking, competition, momentum, director, references, titles as title_guard, score as soundtrack, social_sources, social_web, style_learning, fx_engine, gpu_compositor, sound_design, edit_styles, telegram_ux, flow_engine, treatments, audition, outcomes
+from studio import campaign, composition, sections, music_research, picker, timing, tracking, competition, momentum, director, references, titles as title_guard, score as soundtrack, social_sources, social_web, style_learning, fx_engine, gpu_compositor, sound_design, edit_styles, telegram_ux, flow_engine, treatments, audition, outcomes, brief as brief_mod
 from studio.runtime import fetch_asset, verified_segmentation_bytes
 from studio.analysis_memo import AnalysisMemo, SourceChanged, stat_signature
 from studio.jobs import JobJournal,JobPersistenceError,AlbumPersistenceError
@@ -3428,7 +3428,7 @@ CATEGORY_RE = [
 
 
 def subject_evidence(o, titles=None):
-    """Prioritize occupation and subject context over soundtrack metadata."""
+    """Prioritize campaign/occupation and subject context; keep song titles out of visual classification."""
     def classify(text):
         for category, pattern in CATEGORY_RE:
             if re.search(pattern, text, re.I):
@@ -12848,13 +12848,25 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                 fade = 1.0
                 if gt < fade_in:
                     fade = gt / fade_in
-                if gt > total - 0.45 and not style.get("loop") and not lockup:
+                if gt > total - 0.45 and not style.get("loop") and not lockup and not p.get("is_final_hold") and not style.get("_hold_tagline"):
                     fade = min(fade, max(0.0, (total - gt) / 0.45))
                 if any(a <= gt < b for a, b in breaks):
                     fade = min(fade, 0.06)
                 if fade < 0.999:
                     out = (out.astype(np.float32) * fade).astype(np.uint8)
-                if lockup:
+                _htl = style.get("_hold_tagline")
+                if isinstance(_htl, dict) and _htl.get("text"):
+                    _sf = int(_htl.get("start_frame", 0))
+                    _ef = int(_htl.get("end_frame", total_frames))
+                    if _sf <= done < _ef:
+                        out = brief_mod.render_hold_tagline(
+                            out,
+                            str(_htl["text"]),
+                            (done - _sf) / FPS,
+                            max(0.1, (_ef - _sf) / FPS),
+                            no_glow=bool(_htl.get("no_glow") or style.get("no_glow")),
+                        )
+                elif lockup:
                     out=lockup.apply(out,gt)
                     if lockup.position:style["_lockup_position"]="lower" if lockup.lower else lockup.position
                 if not ass_name and i==n//2 and 0<pi<len(plan)-1 and not (p.get("dialogue") or p.get("ramp")):
@@ -16832,8 +16844,17 @@ def track_fit(mus, L, footage_energy=0.5, style=None):
 
 
 def music_library():
-    """Only recordings in the expressly authorized library."""
-    return [str(p) for p,_ in picker.inventory(picker.library_path(CACHE))]
+    """Only recordings in the expressly authorized library plus bundled original instrumentals."""
+    items = [str(p) for p,_ in picker.inventory(picker.library_path(CACHE))]
+    bundled = HERE / "Tracks"
+    if bundled.is_dir():
+        seen = {str(Path(x).resolve()) for x in items}
+        for p, _ in picker.inventory(bundled):
+            rp = str(p.resolve())
+            if rp not in seen:
+                items.append(str(p))
+                seen.add(rp)
+    return items
 
 
 # ----------------------------------------------------------------------------- trend-aware music discovery
@@ -17599,6 +17620,53 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
     topic = re.sub(r"\s+", " ", re.sub(r"https?://\S+|#\w+|\d{5,}", " ", topic or "")).strip()[:60]
     brief = local_brief(meta_title, ans, topic)
 
+    # Structured creative brief: preserve the complete original request (up to 4,096 chars)
+    # and optionally enrich nuance with local Qwen without overwriting required constraints.
+    structured_brief = o.get("_brief")
+    if not isinstance(structured_brief, dict) and o.get("_music_brief"):
+        structured_brief = brief_mod.parse_structured_brief(
+            str(o.get("_music_brief") or ""),
+            explicit_subject=o.get("name") or topic or None,
+            campaign_pack=o.get("_campaign") if isinstance(o.get("_campaign"), dict) else None,
+        )
+    if isinstance(structured_brief, dict):
+        if structured_brief.get("conflicts"):
+            raise UserError("Conflicting instructions in brief: " + " ".join(structured_brief["conflicts"][:2]))
+        if AI.get("ok") and o.get("ai", True) and not structured_brief.get("ai_enriched"):
+            structured_brief = brief_mod.enrich_brief_with_ai(structured_brief, ai_json)
+        o["_brief"] = structured_brief
+        o["_brief_version"] = int(structured_brief.get("version") or brief_mod.BRIEF_VERSION)
+        o["_brief_sha256"] = str(structured_brief.get("brief_hash") or brief_mod.brief_digest(structured_brief))
+        _b_opts = brief_mod.to_legacy_opts(structured_brief)
+        for _bk in ("no_flash", "no_glow", "no_text", "flicker", "aura_on", "quotes", "captions", "tagline"):
+            if _bk in _b_opts:
+                o[_bk] = _b_opts[_bk]
+        if _b_opts.get("format"):
+            o["format"] = _b_opts["format"]
+        if _b_opts.get("length_set"):
+            o["length"] = _b_opts["length"]
+            o["length_set"] = True
+        if _b_opts.get("song") and not o.get("song"):
+            o["song"] = _b_opts["song"]
+        if _b_opts.get("song_at") is not None and o.get("song_from") != "time":
+            o["song_from"] = "time"
+            o["song_at"] = _b_opts["song_at"]
+        set_format(output_format(o))
+    if isinstance(o.get("_campaign"), dict) and not o.get("_campaign_configured"):
+        o = campaign.configure(o, o["_campaign"])
+        o["_campaign_configured"] = True
+
+    if named is None and o.get("song") and not music_path:
+        progress(f"🎵 Getting your song: “{o['song']}”…", stage=True)
+        try:
+            allow_online_song = bool(
+                o.get("allow_online_trending", False)
+                and o.get("music_mode") != "library"
+                and os.getenv("EDITOR_ONLINE_MUSIC", "0").strip().lower() not in ("0", "off", "false")
+            )
+            named = fetch_song(o["song"], progress, allow_online=allow_online_song)
+        except (UserError,subprocess.TimeoutExpired):
+            progress("Requested track unavailable. No replacement will be substituted.")
     insp = None
     if o["inspire"]:
         query = f"{topic} edit" if topic else ("podcast clip edit" if mode == "talk" else "velocity edit")
@@ -17659,7 +17727,7 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
             direction_attempted = True
             from collections import Counter
             observed = Counter(t for an in ans for t in an.get("_observed_types", ()))
-            context = dict(subject=topic[:60], request=str(o.get("_music_brief") or "")[:300],
+            context = dict(subject=topic[:60], request=str(o.get("_music_brief") or ""),
                            category=category, category_source=category_reason, reference_evidence=learning,
                            footage=dict(clips=len(ans), seconds=round(total_src, 1),
                                         observed_types=dict(observed.most_common(8))),
@@ -17941,6 +18009,12 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                     }.get(_cg.get("look"))
                     if _gl_pal:
                         style["palette"] = _gl_pal
+                    elif style.get("palette") == "mono" and not re.search(
+                        r"\b(?:b&w|bw|black\s+and\s+white|monochrome|mono)\b",
+                        str(o.get("_music_brief") or "").lower(),
+                    ):
+                        _cp_sat = float(((master_plan.get("color_params") or bp.get("color_params") or {}).get("saturation")) or 1.0)
+                        style["palette"] = "film" if _cp_sat >= 0.85 else "dark"
             # Prevent a coarse legacy `lyric` / `esdee` roll from forcing ugly
             # blurred-bar horizontal strip (`layout="fit"`) or random Whisper
             # lyrics when AI Director synthesized a non-lyric blueprint and the
@@ -18001,6 +18075,7 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
     progress("✂️ Planning the cuts…", stage=True)
     breaks = []
     dialogue = []
+    _has_locked_brief_timing = False
     if mode == "talk":
         plan = plan_talk(ans, style, L, brief, rng)
         pal = PALETTES.get(style["palette"], PALETTES["film"])
@@ -18013,10 +18088,16 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
     if mode == "montage":
         if style.get("_tmpl"):
             cap = total_src * (1.15 if style["slowmo"] else 0.9)
+        elif o.get("length_set") and isinstance(o.get("_brief"), dict) and (
+                (o["_brief"].get("timing") or {}).get("reveal") or (o["_brief"].get("timing") or {}).get("final_hold")):
+            # Explicit timed brief (e.g. 15s ad with 0:06 reveal & 0:13-0:15 hold): keep exact requested L!
+            cap = max(L, total_src * 1.5)
         else:
             # Never loop 24s of scarce clips 8-10x to pad out a 30s edit: keep a tight, zero-repeat cut
             cap = total_src * (0.90 if total_src < L * 1.05 else (1.15 if style["slowmo"] else 0.9))
         L = clamp(min(L, cap), 3.0, 600)
+        _lock_exact_len = bool(o.get("length_set") and isinstance(o.get("_brief"), dict) and (
+            (o["_brief"].get("duration_s") or {}).get("level") == "required"))
         if music is not None and L < music["L"] - 0.5 and not style.get("_tmpl") and \
                 not (music.get("user_song") and (o.get("song_from") in ("start", "time") or music.get("start", 0) < 0.05)):
             # the edit got shorter than planned (little footage): choose the song section again for THIS length
@@ -18028,11 +18109,11 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
         if music is not None:
             L = min(L, music["L"])
             # end on the music: the edit's length snaps to a phrase end (else a bar line) near the asked length,
-            # so it resolves instead of stopping mid-bar
+            # so it resolves instead of stopping mid-bar (unless an explicit required brief duration is locked)
             ends = [float(x) for x in (music.get("phrases") if music.get("phrases") is not None else [])] + \
                 [float(x) for x in (music.get("downbeats") if music.get("downbeats") is not None else [])]
             near_ = [x for x in ends if 0.85 * L <= x <= min(music["L"], 1.12 * L)]
-            if near_ and not style.get("_tmpl") and not music.get("fixed"):
+            if near_ and not style.get("_tmpl") and not music.get("fixed") and not _lock_exact_len:
                 ph_ = [x for x in near_ if x in [float(y) for y in (music.get("phrases") if music.get("phrases") is not None else [])]]
                 L2 = min(ph_ or near_, key=lambda x: abs(x - L))
                 log(f"edit length {L:.2f}s -> {L2:.2f}s (ends on a {'phrase' if ph_ else 'bar'})")
@@ -18067,7 +18148,7 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
         style["intent"] = o.get("intent", "")
         # Reference statistics guide taste; never reuse their shots as a story.
         style["_story_context"] = dict(subject=topic[:60], intent=style["intent"],
-            brief=str(o.get("_music_brief") or "")[:4097 if os.getenv("EDITORAI_EXPLICIT_FACTUAL_STORY")=="1" and director.explicit_chronology(o.get("_music_brief")) else 300], category=category,
+            brief=str(o.get("_music_brief") or ""), category=category,
             sequential=director.explicit_chronology(o.get("_music_brief")),
             treatment="anticipation" if o.get("_anticipate") else "immediate",
             reference={k: (insp or {}).get(k) for k in ("shot", "bw", "bpm", "palette", "format")
@@ -18183,19 +18264,48 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                 raise
             except Exception as ex_fx:
                 log("Director FX motivation fallback:", ex_fx)
+        # Enforce exact structured-brief constraints (timed reveal, pre-reveal gating,
+        # settle/no-zoom, final hold, hold-only tagline, and global exclusions).
+        brief_meta = None
+        if isinstance(o.get("_brief"), dict) and not o.get("template"):
+            plan, brief_meta = brief_mod.apply_brief_to_timeline(
+                plan, ans, srcs, o["_brief"], music, L, FPS,
+                campaign_pack=o.get("_campaign") if isinstance(o.get("_campaign"), dict) else None,
+            )
+            o["_brief_meta"] = brief_meta
+            if brief_meta.get("tagline_schedule"):
+                style["_hold_tagline"] = brief_meta["tagline_schedule"]
+            elif isinstance(o.get("_campaign"), dict) and not o.get("no_text"):
+                style["_campaign_lockup"] = campaign.Lockup(o["_campaign"], W, H, L)
+            if o.get("no_text") or (brief_meta.get("tagline_schedule") and brief_meta["tagline_schedule"].get("one_line_only")):
+                style["cards"] = 0.0
+                style["end_card"] = False
+                style["lyrics"] = False
+                o["captions"] = False
+                o["watermark"] = ""
+            if o.get("no_glow"):
+                style["glow"] = 0.0
+                style["aura_on"] = False
+                if isinstance(style.get("color_params"), dict):
+                    style["color_params"] = dict(style["color_params"], halation=0.0)
+            if o.get("no_flash"):
+                style["flash"] = 0.0
+                style["flicker"] = False
         # Align clip action peaks to beat drops and match whip directions to real optical flow
-        if not shot_roles and not o.get("template") and style.get("looks", True):
+        _has_locked_brief_timing = bool(isinstance(o.get("_brief_meta"), dict) and (
+            o["_brief_meta"].get("reveal_t") is not None or o["_brief_meta"].get("hold_start_t") is not None))
+        if not shot_roles and not o.get("template") and style.get("looks", True) and not _has_locked_brief_timing:
             try:
                 flow_res = flow_engine.sequence_shots_by_flow(plan, ans, step=STEP)
                 if flow_res.get("peaks_aligned") or flow_res.get("flows_matched"):
                     log(f"Motion-flow choreography: {flow_res['peaks_aligned']} action peaks aligned, {flow_res['flows_matched']} flow whips matched")
             except Exception as ex_fl:
                 log("Motion-flow sequencing skipped:", type(ex_fl).__name__)
-        if shot_roles:
+        if shot_roles and not _has_locked_brief_timing:
             note="Campaign sequence · "+" → ".join(shot_roles)
             o["_review"]=[note]
             progress(note)
-        elif not o.get("template"):
+        elif not o.get("template") and not _has_locked_brief_timing:
             try:
                 o["_review"] = review_edit(plan, ans, srcs, music, progress, style.get("_attacks", ()))
             except Exception as e_r:
@@ -18203,6 +18313,7 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
         # Never open a montage on a pitch-black or non-subject frame when a
         # bright, high-energy confirmed-subject shot exists in the plan.
         if (len(plan) >= 3 and not o.get("template") and not dialogue
+                and not _has_locked_brief_timing
                 and not director.explicit_chronology(o.get("_music_brief"))
                 and not plan[0].get("story_target") and not plan[0].get("card")):
             def _shot_lum(p_):
@@ -18472,7 +18583,8 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
         title_words_ass = None                  # drawn in the picture (glow, shadow, person in front)
     else:
         title_words_ass, tfx = title_words, None
-    has_ass = build_ass(wd / "captions.ass", plan, ans, hook, caps_on, total, mode=mode, title_words=title_words_ass,
+    _suppress_ass = bool(o.get("no_text") or (style.get("_hold_tagline") and style["_hold_tagline"].get("one_line_only")))
+    has_ass = False if _suppress_ass else build_ass(wd / "captions.ass", plan, ans, hook, caps_on, total, mode=mode, title_words=title_words_ass,
                         watermark="" if o.get("no_text") else o.get("watermark") or WATERMARK, cap_style=o.get("cap_style", "cinematic"),
                         lyrics=lyric_words, lyric_mode=("phrase" if lyric_words else style.get("lyric_style", "tracked")), cards=card_words, big_cards=bool(style.get("card_words")),
                         end_card=(str(o.get("watermark") or WATERMARK).lstrip("@") if (o.get("watermark") or WATERMARK)
@@ -18515,7 +18627,7 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                     style["_typo"] = tl_
                     log(f"typography like the reference: {len(evs_)} text moments, {tm_['typo_style']['font']} font, "
                         f"colour {tm_['typo_style']['main']}")
-    if mode == "montage" and not tm_:
+    if mode == "montage" and not tm_ and not _has_locked_brief_timing:
         timing.align(plan, srcs, infos, music, FPS, visual_impulses)
         composition.direct(plan, infos, style.get("_reveal_events"), FPS, style.get("intent"),
                            H > W and o["layout"] == "crop" and os.getenv("EDITOR_REVEAL", "1") != "0",
@@ -18552,6 +18664,17 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                    no_flash=bool(style.get("no_flash")))
     for n_ in qc["notes"]:
         log("QC:", n_)
+    # Intentional brief-directed final holds and settled ("let the motion settle")
+    # reveal shots are NOT frozen-picture defects. Exclude them BEFORE repair_targets!
+    _locked_calm_idxs = {
+        idx_h for idx_h, p_h in enumerate(plan)
+        if p_h.get("is_final_hold") or (p_h.get("is_reveal_shot") and p_h.get("zoom") in ("static", None))
+    }
+    if _locked_calm_idxs:
+        if qc.get("frozen"):
+            qc["frozen"] = [i_f for i_f in qc["frozen"] if i_f not in _locked_calm_idxs]
+        if qc.get("freeze_causes"):
+            qc["freeze_causes"] = [fc for fc in qc["freeze_causes"] if fc[2] not in _locked_calm_idxs]
     story_before_repair=director.story_alignment(plan,style.get("_story"),rendered=True)
     repair_history=[]
     if mode=="montage" and director.repair_targets(qc,plan):
@@ -18559,6 +18682,8 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
         rejected={}
         trimmed=set()
         fit_retimed=set()
+        _brief_rev_srcs = set((((o.get("_brief_meta") or {}).get("binding_report") or {}).get("reveal_sources") or ()))
+        _brief_rev_t = (o.get("_brief_meta") or {}).get("reveal_t")
         # Bounded independent repairs: a bad replacement for one shot must
         # not cancel a good replacement for another, nor erase the story.
         # Eligibility abstentions are not full renders. Keep the full 4-render
@@ -18676,7 +18801,13 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
             remix_receipts={}
             remix_evidence=None
             try:
-                if not tm_ and fit_retime is None:
+                if _has_locked_brief_timing and _brief_rev_srcs:
+                    if _brief_rev_t is not None and plan[k]["t0"] + plan[k]["dur"] <= float(_brief_rev_t) + 1.5 / FPS:
+                        if plan[k]["src"] in _brief_rev_srcs:
+                            raise ValueError("QC repair would leak reveal clip before reveal_t")
+                    if plan[k].get("is_reveal_shot") and plan[k]["src"] not in _brief_rev_srcs:
+                        raise ValueError("QC repair would replace reveal clip with non-reveal source")
+                if not tm_ and fit_retime is None and not _has_locked_brief_timing:
                     timing.align(plan,srcs,infos,music,FPS,visual_impulses)
                     composition.direct(plan,infos,style.get("_reveal_events"),FPS,style.get("intent"),
                                        H>W and o["layout"]=="crop" and os.getenv("EDITOR_REVEAL","1")!="0",
@@ -18878,7 +19009,7 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
             sheet_=competition.critic.color_midpoint_sheet(out,entries,wd/"shots.jpg",FPS)
     except Exception as e_s:
         log("contact sheet:", e_s)
-    timeline = [{key: p.get(key) for key in ("t0","dur","src","s","span","speed","speed_curve","arc_phase","transition_in","fx_tags","cx","cy","zoom","base","ramp","_anchor","anchor_applied","anchor_status","reveal_s","reveal_review","tin","tout","tr_in","tdir","tdir_in","tdir_out","story_phase","directed_effect","layered_treatment","layer_review")} for p in plan]
+    timeline = [{key: p.get(key) for key in ("t0","dur","src","s","span","speed","speed_curve","arc_phase","transition_in","fx_tags","cx","cy","zoom","zi","zoom_move","base","ramp","_anchor","anchor_applied","anchor_status","reveal_s","reveal_review","tin","tout","tr_in","tdir","tdir_in","tdir_out","story_phase","directed_effect","layered_treatment","layer_review","brief_role","is_reveal_shot","is_final_hold")} for p in plan]
     for i,(entry,shot) in enumerate(zip(timeline,plan)):
         if chosen_identity is not None:entry["selected_identity_check"]=identity_rows[i]
         if not shot.get("card") and 0 <= shot["src"] < len(ans):
@@ -18907,6 +19038,8 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
             "story_alignment": director.story_alignment(plan, style.get("_story"),rendered=True),
             "chronology": director.source_progression(plan,style.get("_story"),rendered=True),
             "_story_requirement": director.story_brief_requirements(o.get("_music_brief")),
+            "_brief": o.get("_brief"), "_brief_meta": o.get("_brief_meta"),
+            "brief_version": o.get("_brief_version"), "brief_sha256": o.get("_brief_sha256"),
             "story_before_repair": story_before_repair, "shot_repairs":repair_history,
             "w": W, "h": H, "palette": style.get("palette"), "extra": sorted(extra), "style_name": style.get("name"), "creative_category":category, "taste_subject":o.get("_taste_subject"),
             "creative_plan": dict(treatment=(style.get("_blueprint") or {}).get("id"),
@@ -18965,18 +19098,41 @@ LANG_NAMES = {"nl": "Dutch", "en": "English", "fr": "French", "de": "German", "e
               "bn": "Bengali", "ms": "Malay", "tl": "Tagalog", "sr": "Serbian", "hr": "Croatian", "bg": "Bulgarian"}
 
 
-def fetch_song(song, progress=None, allow_variant=None):
-    """Resolve the requested exact existing recording in the authorized library."""
+def fetch_song(song, progress=None, allow_variant=None, *, allow_online=False):
+    """Resolve the requested exact existing recording in the authorized library or bundled originals."""
     try:
         match=picker.exact_named(picker.library_path(CACHE),song)
     except ValueError as error:
         raise UserError(str(error)) from error
-    if not match:
-        raise UserError(f"I couldn't find the exact recording “{song}” in your authorized music library. Upload it or add it to the library.")
-    path,row=match
-    if progress:
-        progress("Using the matching authorized local recording.")
-    return dict(row,path=str(path),source="authorized local library",song=song)
+    if not match and (HERE / "Tracks").is_dir():
+        try:
+            match=picker.exact_named(HERE / "Tracks",song)
+        except ValueError as error:
+            raise UserError(str(error)) from error
+        if match:
+            path,row=match
+            if progress:
+                progress("Using the matching bundled original recording.")
+            return dict(row,path=str(path),source="bundled original",song=song)
+    if match:
+        path,row=match
+        if progress:
+            progress("Using the matching authorized local recording.")
+        return dict(row,path=str(path),source="authorized local library",song=song)
+    if allow_online:
+        if progress:
+            progress(f"🎵 Downloading “{song}” via yt-dlp…")
+        fetched = picker.fetch_trending_audio(
+            {"title": song, "query": f"{song} official audio"},
+            CACHE, ytdlp_prefix=_ytdlp(), timeout=60,
+        )
+        if fetched is not None and Path(fetched).is_file():
+            try:
+                fid = picker.fingerprint(fetched)
+            except OSError:
+                fid = ""
+            return dict(title=song, artist="", path=str(fetched), source="named", song=song, id=fid)
+    raise UserError(f"I couldn't find the exact recording “{song}” in your authorized music library. Upload it or add it to the library.")
 
 
 # ----------------------------------------------------------------------------- options text parsing
@@ -19007,7 +19163,12 @@ def _clock_ms(value):
 
 def song_at(text):
     raw=text or ""
-    masked=_unquoted(raw)
+    # Mask finished-video hold/reveal clauses (e.g. "Hold the final image from 0:13 to 0:15", "At 0:06")
+    # so they are never mistaken for a recording seek range or timestamp.
+    masked_video = raw
+    for pat_v in (brief_mod._HOLD_RANGE_RE, brief_mod._REVEAL_AT_RE):
+        masked_video = pat_v.sub(lambda m: " " * len(m.group(0)), masked_video)
+    masked=_unquoted(masked_video)
     segment=_SONG_RANGE.search(masked)
     if segment:
         start,end=map(_clock_ms,segment.groups())
@@ -19080,17 +19241,46 @@ def parse_opts(text):
         o["lyrics"] = "full"
     if at_ is not None:
         o["song_from"], o["song_at"] = "time", at_
+    else:
+        m_use_rec = brief_mod._USE_RECORDING_RE.search(t)
+        if m_use_rec:
+            rec_s = brief_mod.parse_timecode(m_use_rec.group(3))
+            if rec_s is not None:
+                o.setdefault("song", m_use_rec.group(2).strip(" .,\"'“”")[:100])
+                o["song_from"], o["song_at"] = "time", rec_s
+                t = (t[:m_use_rec.start()] + " " + t[m_use_rec.end():]).strip()
     section = re.search(SECTION_WORDS,t)
-    if section and at_ is None:
+    if section and o.get("song_at") is None:
         o["song_from"] = "start" if section[0].lower().startswith(("from","van")) else "best"
     t = re.sub(SECTION_WORDS," ",t).strip()
-    m = re.search(r"[\"“”'‘’]([^\"“”]{2,80})[\"“”'‘’]", t)
+    # Mask explicit subject:"..." literal so it is never mistaken for a quoted hook
+    t_for_hook = re.sub(r'(?i)\bsubject\s*:\s*["“][^"”\n]{2,120}["”]', " ", t)
+    m = re.search(r"[\"“”'‘’]([^\"“”]{2,80})[\"“”'‘’]", t_for_hook)
     if m:
-        o["hook"] = m.group(1).strip()
+        pre_h = t_for_hook[max(0, m.start() - 60):m.start()].lower()
+        if not re.search(r"\b(tagline|line\s+of\s+text|approved|closing\s+line)\b", pre_h):
+            o["hook"] = m.group(1).strip()
         t = t.replace(m.group(0), " ")
     t = re.sub(r"https?://\S+", " ", t)
+    # Propagate multi-item negations ("No flashes, glow or spoken narration") before positive tokens
+    _, neg_flags, t_neg = brief_mod._parse_exclusions(t)
+    if neg_flags.get("no_flash"):
+        o["no_flash"] = True
+        o["flicker"] = False
+    if neg_flags.get("no_glow"):
+        o["no_glow"] = True
+        o["aura_on"] = False
+    if neg_flags.get("excluded_presets"):
+        o["excluded_presets"] = sorted(set(o.get("excluded_presets", ())) | set(neg_flags["excluded_presets"]))
+    if neg_flags.get("no_narration"):
+        o["quotes"] = False
+    if neg_flags.get("no_text"):
+        o["no_text"] = True
+        o["captions"] = False
+    if neg_flags.get("original"):
+        o["original"] = True
     low = re.sub(r"\b(?:no|without|zonder)\s+(?:captions?|caps|subs|subtitles|ondertitels?)\b",
-                 "nocaptions", t, flags=re.I)
+                 "nocaptions", t_neg, flags=re.I)
     # Song names and quoted hooks have already been isolated; this phrase
     # is the ordinary-language equivalent of the source-only `nomusic`.
     low = re.sub(r"\b(?:no|without)\s+(?:background\s+)?music\b", "nomusic", low, flags=re.I)
@@ -19098,9 +19288,11 @@ def parse_opts(text):
     # tokens. The song/title and quoted hook have already been separated.
     no_sfx = re.compile(r"(?i)\b(?:(?:no|without|not|zonder)\s+(?:sfx|whoosh(?:es)?|sound\s+effects?|effects-sound)"
                         r"|sfx\s*(?::|=)?\s*(?:off|false)|nosfx)\b")
-    disable_sfx = bool(no_sfx.search(low))
+    disable_sfx = bool(no_sfx.search(low)) or (neg_flags.get("sfx") is False)
     low = no_sfx.sub(" ", low)
     low = re.sub(r"(?i)\b(?:preset|style)\s*[:=]\s*([\w-]+)", lambda m_: "preset:" + m_.group(1).lower().replace("-", ""), low)
+    low = re.sub(r"(?i)\bquality\s*[:=]\s*(fast|quick|director|masterpiece)\b", lambda m_: "quality:" + m_.group(1).lower(), low)
+    low = re.sub(r"(?i)\b(\d{1,3})-(?:s|sec|secs|seconds?|second)\b", r"\1s", low)
     low = re.sub(r"\bno\s+inspo|no\s+inspiration\b", "noinspo", low, flags=re.I)
     low = re.sub(r"(?i)\buse\s+(?:the\s+)?(?:clip|clips|video)(?:'?s)?\s+music\b", "clipmusic", low)
     # Explicit format syntax may reset a saved portrait preference to Auto.
@@ -19171,6 +19363,14 @@ def parse_opts(text):
             o["pace"] = "insane"
         elif l in ("nocaptions", "nocaps", "nosubs"):
             o["captions"] = False
+        elif l in ("notext",):
+            o["no_text"] = True
+            o["captions"] = False
+        elif l.startswith("quality:") and len(l) > 8:
+            qv = l[8:]
+            if qv in ("fast", "quick", "director", "masterpiece"):
+                o["quality"] = "fast" if qv == "quick" else qv
+                o["candidates"] = {"fast": 1, "director": 2, "masterpiece": 4}[o["quality"]]
         elif l in ("captions", "caps", "subs", "subtitles"):
             o["captions"] = True
         elif l in ("fit", "blur", "full"):
@@ -19989,7 +20189,7 @@ class Bot:
                 prefs["music_unavailable"]=True
         return dict(v=1,**prefs)
 
-    def build_job(self,chat,items,text,paths=None,seed=None,use_pending=True,remake=None):
+    def build_job(self,chat,items,text,paths=None,seed=None,use_pending=True,remake=None,brief=None):
         # Album promotion consumes one-off settings only after its transaction.
         pend=self.pending_opts.get(chat) if use_pending and paths is None else None
         current=parse_opts(text)
@@ -20001,9 +20201,22 @@ class Bot:
                 saved=re.sub(SECTION_WORDS," ",song_at(saved)[1])
             if not current.get("song"):
                 text=((text or "")+" "+saved).strip()
-        job=dict(chat=chat,items=items,text=text or "",paths=list(paths) if paths is not None else None,
+        full_text = text or ""
+        person_item = next((it for it in (items or ()) if isinstance(it, dict) and it.get("kind") == "person"), None)
+        if brief is None and (full_text.strip() or (person_item and person_item.get("brief"))):
+            brief_src = (person_item.get("brief") if person_item and person_item.get("brief") else full_text)
+            if person_item and pend and time.time()-pend[1]<1800 and not current.get("original") and not current.get("song"):
+                brief_src = (brief_src + " " + pend[0]).strip()
+            brief = brief_mod.parse_structured_brief(
+                brief_src,
+                explicit_subject=(person_item.get("name") if person_item else None),
+            )
+        job=dict(chat=chat,items=items,text=full_text,paths=list(paths) if paths is not None else None,
                  seed=seed if seed is not None else random.randint(0,10**6),
                  settings_snapshot=self.snapshot_settings(chat))
+        if isinstance(brief, dict):
+            job["brief"] = brief
+            job["brief_version"] = int(brief.get("version") or brief_mod.BRIEF_VERSION)
         if paths is not None:
             # The caller captured the actual previous edit before enqueuing.
             context=remake or {}
@@ -20021,8 +20234,8 @@ class Bot:
                     job["settings_snapshot"]={k:prior.get(k) for k in job["settings_snapshot"] if k in prior}
         return job
 
-    def enqueue(self, chat, items, text, paths=None, seed=None, remake=None):
-        job=self.build_job(chat,items,text,paths,seed,remake=remake)
+    def enqueue(self, chat, items, text, paths=None, seed=None, remake=None, brief=None):
+        job=self.build_job(chat,items,text,paths,seed,remake=remake,brief=brief)
         pos=self.jobs.qsize()+(1 if self.current else 0)
         if self.submit_job(job) is None:
             return
@@ -20324,11 +20537,16 @@ class Bot:
             self.send(chat, "👍 Got it: " + (", ".join(bits) or "noted") + ". Now send the clips, or type who the "
                             "edit is about (e.g. Central Cee).")
             return
-        if text.strip() and len(text) <= 240:
+        if text.strip() and len(text) <= brief_mod.MAX_BRIEF_CHARS:
             name, rest = person_from_text(text)
             if name:
-                self.send(chat, f"🎬 Edit requested for {name}.")
-                self.enqueue(chat, [{"kind": "person", "name": name, "brief": text}], rest)
+                parsed_b = brief_mod.parse_structured_brief(text, explicit_subject=name)
+                if parsed_b.get("conflicts"):
+                    self.send(chat, "❓ " + parsed_b["conflicts"][0] + " Which should I follow?")
+                    return
+                label = parsed_b.get("display_label") or name[:60]
+                self.send(chat, f"🎬 Edit requested for {label}.")
+                self.enqueue(chat, [{"kind": "person", "name": name, "brief": text}], rest, brief=parsed_b)
                 return
         self.send(chat, "Who should the edit be about? Type a name (e.g. LeBron James), or send a video/link. /help")
 
@@ -20881,12 +21099,18 @@ class Bot:
         elif cmd == "/automusic":
             setting("automusic", ["on", "off"], arg)
         elif cmd in ("/person", "/edit", "/make"):
-            name, rest = person_from_text(" ".join(parts[1:]))
+            raw_arg = text[len(parts[0]):].strip()
+            name, rest = person_from_text(raw_arg)
             if not name:
                 self.send(chat, "Who should the edit be about? Example: /person LeBron James 30s")
             else:
-                self.send(chat, f"🎬 Making an edit of {name}…")
-                self.enqueue(chat, [{"kind": "person", "name": name, "brief": " ".join(parts[1:])}], rest)
+                parsed_b = brief_mod.parse_structured_brief(raw_arg, explicit_subject=name)
+                if parsed_b.get("conflicts"):
+                    self.send(chat, "❓ " + parsed_b["conflicts"][0] + " Which should I follow?")
+                    return
+                label = parsed_b.get("display_label") or name[:60]
+                self.send(chat, f"🎬 Making an edit of {label}…")
+                self.enqueue(chat, [{"kind": "person", "name": name, "brief": raw_arg}], rest, brief=parsed_b)
         elif cmd == "/diagnostics":
             self.send(chat, f"EditorAI {VERSION} · launcher {os.environ.get('EDITOR_LAUNCHER_VERSION','older')}\n"
                       + ai_status_report(saved_default=c.get("ai",True),check_service=True)+"\n"
@@ -21053,8 +21277,18 @@ class Bot:
             if not last or not all(Path(p).exists() for p in last["paths"]):
                 self.send(chat, "There is no previous edit to remake.")
                 return
-            self.enqueue(chat, [], (last.get("text") or "") + " " + " ".join(parts[1:]),
-                         paths=last["paths"], seed=random.randint(0, 10 ** 6), remake=last)
+            delta_raw = text[len(parts[0]):].strip()
+            remix_brief = None
+            if isinstance(last.get("brief"), dict):
+                remix_brief = brief_mod.merge_remix_brief(last["brief"], delta_raw) if delta_raw else dict(last["brief"])
+                if remix_brief.get("conflicts"):
+                    self.send(chat, "❓ " + remix_brief["conflicts"][0] + " Which should I follow?")
+                    return
+                remix_text = remix_brief.get("raw_text") or ((last.get("text") or "") + " " + delta_raw).strip()
+            else:
+                remix_text = ((last.get("text") or "") + " " + delta_raw).strip()
+            self.enqueue(chat, [], remix_text,
+                         paths=last["paths"], seed=random.randint(0, 10 ** 6), remake=last, brief=remix_brief)
         elif cmd == "/local":
             files = sorted([f for f in INBOX.iterdir() if f.suffix.lower() in VIDEO_EXT], key=lambda f: f.name.lower())
             if not files:
@@ -21542,6 +21776,10 @@ class Bot:
             completed=cp.load("rendered",request,roots=(OUT_DIR,wd)) if cp else None
             opts = {k: prefs.get(k) for k in DEFAULTS}
             brief_opts=parse_opts(job["text"])
+            if isinstance(job.get("brief"), dict):
+                for _k, _v in brief_mod.to_legacy_opts(job["brief"]).items():
+                    if _v is not None:
+                        brief_opts[_k] = _v
             opts.update(brief_opts)
             explicit_song=opts.get("song")
             if prefs.get("music_mode")=="nomusic" and not explicit_song:
@@ -21633,6 +21871,8 @@ class Bot:
                                      f"({len(lib_vids)} videos) — reusing them and searching for new footage too.")
                         progress(f"🔎 Finding footage of {it['name']}…")
                         source_opts=parse_opts(job["text"])
+                        if isinstance(job.get("brief"), dict):
+                            source_opts.update({k: v for k, v in brief_mod.to_legacy_opts(job["brief"]).items() if v is not None})
                         if acquisition_memo is None:acquisition_memo=AnalysisMemo()
                         library_sources=[(x["path"], {"vid":x.get("vid"),"title":x.get("title",""),"channel":x.get("channel",""),
                                                      "official":False,"library":True,"legacy_channel_hint":bool(x.get("official"))})
@@ -21641,10 +21881,12 @@ class Bot:
                         # acquisition budget; it must not restart remote work.
                         acquisition_deadline=time.monotonic()+acquisition.SOFT_DEADLINE_S
                         acquisition_outcome={}
+                        # Keep private creative directions strictly out of public searches.
+                        public_brief = ((job.get("brief") or {}).get("public_search_subject") or it["name"])
                         try:
                             got = gather_footage(it["name"], wd / "src", progress,
                                 n_videos=max(4, 8-min(4,len(lib_vids))), exclude=lib_vids,
-                                brief=it.get("brief") or job.get("text") or it["name"],
+                                brief=public_brief,
                                 target_length=source_opts.get("length",prefs.get("length",DEFAULTS["length"])),
                                 pace=source_opts.get("pace",prefs.get("pace","auto")),existing=library_sources,analysis_memo=acquisition_memo,
                                 deadline=acquisition_deadline,outcome=acquisition_outcome,
@@ -21693,6 +21935,11 @@ class Bot:
                     self.journal.update(job)
                 except (OSError,ValueError,TypeError,sqlite3.Error):
                     log("Source checkpoint unavailable; rendering can continue.")
+            if isinstance(job.get("brief"), dict):
+                _bo = brief_mod.to_legacy_opts(job["brief"])
+                for _k, _v in _bo.items():
+                    if _v is not None:
+                        opts[_k] = _v
             person = next((it["name"] for it in job["items"] if it["kind"] == "person"), None)
             if local_subject:
                 person = None
@@ -21716,8 +21963,11 @@ class Bot:
                 opts.pop("hook", None) if opts.get("hook") == person else None
             opts["ai"] = prefs.get("ai", True) is not False
             opts["_viewer"] = viewer_key(chat)
-            opts["_music_brief"] = (next((it.get("brief") for it in job["items"] if it.get("brief")),None)
-                                    or job["text"])[:500]
+            opts["_music_brief"] = str(
+                (job.get("brief") or {}).get("raw_text")
+                or next((it.get("brief") for it in job.get("items", ()) if isinstance(it, dict) and it.get("brief")), "")
+                or job.get("text") or ""
+            )
             if isinstance(job.get("_edit_dna"), dict):
                 opts["_edit_dna"] = job["_edit_dna"]
             opts["avoid_sounds"] = c.get("recent_sounds", [])
@@ -21786,6 +22036,7 @@ class Bot:
                         self.cfg["last"][str(chat)]={"paths":kept,"text":job["text"],"title":title,
                             "name":None if local_subject or pack else person,
                             "campaign":pack,
+                            "brief":job.get("brief"),
                             "job_id":durable_id,"generated_dir":str(keep)}
                         try:
                             save_cfg(self.cfg)
@@ -21824,6 +22075,9 @@ class Bot:
             if missing_speech:
                 lines.append(f"⚠️ Speech-derived timing unverified on {missing_speech} input(s); local speech recognition unavailable or failed.")
             lines.extend(identity_evidence.delivery_notice(res.get("identity")))
+            _ba = res.get("brief_adherence") or ((res.get("competition") or {}).get("metrics") or {}).get("brief_adherence")
+            if isinstance(_ba, dict) and _ba.get("unmet_short_message"):
+                lines.append("⚠️ " + str(_ba["unmet_short_message"]))
             if res["title"]:
                 lines.append(res["title"])
             lines.append(" ".join(res["hashtags"]))
@@ -23975,12 +24229,17 @@ def natural_directives(text):
 def person_from_text(text):
     """'edit of lebron james 30s fast' -> ('Lebron James', '30s fast')"""
     t = text.strip()
-    literal = re.match(r'(?i)subject:\s*"([^"]{2,60})"', t)
+    literal = re.match(r'(?i)subject:\s*"([^"]{2,120})"', t)
     if literal and len(literal[1].strip()) >= 2:
         return literal[1].strip(), t[literal.end():].strip()
     t=re.sub(r"(?i)^an?\s+edit\s+(?:of|for|about)\s+","",t)
     t=re.sub(r"(?i)\s+(?:using|with|to)\s+(?:the\s+)?(?:song|track|music)(?:\s*[:=]\s*|\s+)(?=\S)"," song: ",t,count=1)
     t=re.sub(r"[|•]+(?=\s*(?:\d+|song\b|style\b|quality\b|vertical|portrait|landscape|luxury|cinematic|dark|fast|slow|night drive|hard phonk|sports hype|minimal|aura))"," ",t,flags=re.I)
+    # Natural-language creative briefs (e.g. "Make a 15-second vertical ad for CIRCA..."
+    # or "Make a 20-second vertical Porsche 911 GT3 RS edit...") preserve the FULL brief!
+    b_subj, b_kind, _, _ = brief_mod._extract_subject_and_kind(t)
+    if b_subj and b_kind != "legacy":
+        return b_subj, t
     # Only remove filler after a request verb. Names can start with A, Of or Van.
     dutch_request = bool(re.match(r"(?i)^(?:(?:please|pls)\s+)?maak\b", t))
     if re.match(r"(?i)^(make|maak|create|do|edit|please|pls)\b", t):
