@@ -22,28 +22,34 @@ VISION = {
 }
 
 
-def use_vision(folder):
+def use_vision(folder, data=None):
     """Provide optional OpenCV Zoo weights to the isolated child without modifying its cache."""
-    pack = folder / 'Vision'
-    if not pack.exists():
-        return
-    u.safe(pack)
-    for name, (size, digest) in VISION.items():
-        path = u.safe(pack / name)
-        u.check(path.is_file() and path.stat().st_size == size, 'Missing or incomplete vision file: ' + name)
-        with path.open('rb') as f:
-            u.check(hashlib.file_digest(f, 'sha256').hexdigest() == digest, 'Changed vision file: ' + name)
-    os.environ['EDITOR_VISION_PACK'] = str(pack.resolve())
+    candidates = [folder / 'Vision']
+    if data is not None:
+        candidates.append(data / 'Vision')
+    for pack in candidates:
+        if not pack.exists():
+            continue
+        u.safe(pack)
+        for name, (size, digest) in VISION.items():
+            path = u.safe(pack / name)
+            u.check(path.is_file() and path.stat().st_size == size, 'Missing or incomplete vision file: ' + name)
+            with path.open('rb') as f:
+                u.check(hashlib.file_digest(f, 'sha256').hexdigest() == digest, 'Changed vision file: ' + name)
+        os.environ['EDITOR_VISION_PACK'] = str(pack.resolve())
+        return True
+    return False
 
 
 def install_vision(folder, fetch=None):
     """Optional one-time installation, limited to OpenCV Zoo's published files."""
     import tempfile
     from urllib.request import urlopen
+    folder.mkdir(parents=True, exist_ok=True)
     dest = u.safe(folder / 'Vision')
     if dest.exists():
         use_vision(folder)
-        return
+        return True
     fetch = fetch or urlopen
     models = {
         'yunet': ('face_detection_yunet', 'face_detection_yunet_2023mar'),
@@ -67,7 +73,7 @@ def install_vision(folder, fetch=None):
                 (pack / filename).write_bytes(payload)
         u.check(not dest.exists(), 'Vision directory changed. Run again.')
         pack.rename(dest)
-    use_vision(folder)
+    return use_vision(folder)
 
 
 # Optional, read-only media pack. The verified source snapshot pins every byte.
@@ -198,7 +204,15 @@ def run(home, folder, data, check_only=False):
         with u.locked(u.safe(root / 'engine-guard')):
             u.require_windows_media_tools()
             use_originals(folder, data)
-            use_vision(folder)
+            has_vision = use_vision(folder, data)
+            auto_vision = os.environ.get('EDITOR_AUTO_VISION', '1').strip().lower() not in ('0', 'false', 'off', 'no')
+            if not has_vision and not check_only and u.WINDOWS and auto_vision:
+                try:
+                    u.announce('Installing verified OpenCV face models (one-time download to persistent EditorAI data)...')
+                    install_vision(data)
+                    has_vision = use_vision(folder, data)
+                except Exception as err:
+                    u.announce(f'OpenCV face models unavailable right now ({err}). Face verification will retry next launch.')
             startup_diagnostics(data)
             schema = u.safe(data / 'editor-schema.txt')
             u.check(not schema.exists() or schema.read_text().strip() == '1', 'Unsupported data schema')
@@ -225,12 +239,13 @@ if __name__ == '__main__':
         data = Path(os.getenv('EDITOR_DATA') or home / 'EditorAI').resolve()
         if sys.argv[1:] == ['--install-vision']:
             Snapshot(HERE)
-            install_vision(HERE)
+            install_vision(data)
+            use_vision(HERE, data)
             print('OpenCV face tools verified. Restart EditorAI to use them.')
             sys.exit(0)
         if sys.argv[1:] == ['--diagnostics']:
             use_originals(HERE, data)
-            use_vision(HERE)
+            use_vision(HERE, data)
             diag = startup_diagnostics(data, out=print)
             sys.exit(0 if (diag['python']['ok'] and diag['ffmpeg']['ok']) else 1)
         sys.exit(run(home, HERE, data, sys.argv[1:] == ['--check']))

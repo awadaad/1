@@ -541,20 +541,22 @@ class GPUFrameProcessor:
 
     def directional_blur(self, frame, angle_deg: float, length: int):
         """Real directional motion-blur convolution kernel along `angle_deg`."""
-        L = max(1, min(65, int(round(length)) | 1))
+        ang = float(angle_deg) % 180.0
+        # Exact 1D fast path for horizontal (0/180) and vertical (90/270) whips — ~60x faster
+        # and supports wide cinema 1080p whip streaks (up to 181px) cleanly without seams!
+        is_horiz = min(ang, 180.0 - ang) < 1e-3
+        is_vert = abs(ang - 90.0) < 1e-3
+        max_len = 181 if (is_horiz or is_vert) else 65
+        L = max(1, min(max_len, int(round(length)) | 1))
         if L < 3:
             if self._is_tensor(frame):
                 return frame
             batch, single = _validate_bgr_input(frame)
             return batch[0].copy() if single else batch.copy()
-        ang = float(angle_deg) % 180.0
-        # Exact 1D fast path for horizontal (0/180) and vertical (90/270) whips — ~60x faster!
-        is_horiz = min(ang, 180.0 - ang) < 1e-3
-        is_vert = abs(ang - 90.0) < 1e-3
         if is_horiz or is_vert:
             half = L // 2
             ts = np.arange(-half, half + 1, dtype=np.float32)
-            k1 = np.exp(-0.5 * (ts / max(1.0, half * 0.78)) ** 2)
+            k1 = np.exp(-0.5 * (ts / max(1.0, half * 0.72)) ** 2)
             k1 /= float(k1.sum())
             k_2d = k1.reshape(1, L) if is_horiz else k1.reshape(L, 1)
             if self._is_tensor(frame):
@@ -610,10 +612,10 @@ class GPUFrameProcessor:
         x = self._F.pad(t, (pad, pad, pad, pad), mode=pad_mode)
         return self._F.conv2d(x, w, groups=c)
 
-    def radial_zoom_blur(self, frame, strength: float, center: tuple[float, float] = (0.5, 0.5), samples: int = 7):
+    def radial_zoom_blur(self, frame, strength: float, center: tuple[float, float] = (0.5, 0.5), samples: int = 18):
         """Smooth concentric radial zoom blur for drop hits and zoom-through transitions."""
         strength = float(max(0.0, min(0.45, strength)))
-        samples = max(3, min(13, int(samples)))
+        samples = max(3, min(32, int(samples)))
         if strength < 1e-4:
             if self._is_tensor(frame):
                 return frame
@@ -638,7 +640,8 @@ class GPUFrameProcessor:
         for i in range(samples):
             frac = i / max(1, samples - 1)
             scale = 1.0 + strength * frac
-            wt = 1.0 - 0.55 * frac
+            # Smooth raised-cosine taper prevents visible outer ghost rings
+            wt = 0.5 * (1.0 + math.cos(math.pi * frac * 0.88))
             M = np.array([[scale, 0.0, cx_px * (1.0 - scale)],
                           [0.0, scale, cy_px * (1.0 - scale)]], dtype=np.float32)
             warped = cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
@@ -654,7 +657,7 @@ class GPUFrameProcessor:
         for i in range(samples):
             frac = i / max(1, samples - 1)
             scale = 1.0 + strength * frac
-            wt = 1.0 - 0.55 * frac
+            wt = 0.5 * (1.0 + math.cos(math.pi * frac * 0.88))
             M = np.array([[scale, 0.0, cx_px * (1.0 - scale)],
                           [0.0, scale, cy_px * (1.0 - scale)]], dtype=np.float32)
             acc = acc + self._warp_affine_tensor(t, M, (w, h), border="reflect") * wt

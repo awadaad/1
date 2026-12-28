@@ -262,6 +262,15 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(wl.shape, a.shape)
         self.assertGreater(float(wl[:, :30, 2].mean()), float(wl[:, -30:, 2].mean()))
         self.assertGreater(float(wl[:, -30:, 0].mean()), float(wl[:, :30, 0].mean()))
+        # Seamless feathered whip has NO hard single-pixel box-slide seam jump at midpoint
+        col_means = wl[:, :, 2].astype(np.float32).mean(axis=0)
+        self.assertLess(float(np.abs(np.diff(col_means)).max()), 12.0)
+        # Zero edge pop near start/end boundaries
+        near_start = blend_transition(a, b, 0.01, kind="whip_left", processor=cpu)
+        near_end = blend_transition(a, b, 0.99, kind="whip_left", processor=cpu)
+        self.assertLess(float(np.abs(near_start.astype(float) - a.astype(float)).mean()), 1.0)
+        b_resized = cv2.resize(b, (160, 100))
+        self.assertLess(float(np.abs(near_end.astype(float) - b_resized.astype(float)).mean()), 1.0)
 
 
 class SpringCameraTrackerTests(unittest.TestCase):

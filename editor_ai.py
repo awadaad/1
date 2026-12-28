@@ -639,12 +639,13 @@ _DNN_LOCK = threading.Lock()
 
 
 def _bundled_vision_file(filename):
-    """Locate verified OpenCV Zoo weights from EDITOR_VISION_PACK or local Vision/ folder."""
+    """Locate verified OpenCV Zoo weights from EDITOR_VISION_PACK, local Vision/, or persistent DATA/Vision/."""
     candidates = []
     pack = os.environ.get("EDITOR_VISION_PACK", "").strip()
     if pack:
         candidates.append(Path(pack) / filename)
     candidates.append(Path(__file__).resolve().parent / "Vision" / filename)
+    candidates.append(DATA / "Vision" / filename)
     for cand in candidates:
         try:
             if cand.is_file() and cand.stat().st_size > 10000:
@@ -9757,7 +9758,17 @@ def _gpu_flow_warp_blend(a, b, flow_a, flow_b, alpha, v0=None, v1=None, sign_a=-
                 vb = F.grid_sample(tv1, gb, mode="bilinear", padding_mode="border", align_corners=True)
                 wa_ = (1.0 - alpha) * (va + 0.08)
                 wb_ = alpha * (vb + 0.08)
-                out = (wa * wa_ + wb * wb_) / (wa_ + wb_)
+                w_b = wb_ / (wa_ + wb_)
+                # Photometric disocclusion gate: where warped frames strongly disagree
+                # (e.g. fast waving hand/arm where flow missed), smoothly bias toward the
+                # closer-in-time frame instead of translucent 50/50 double-limb ghosting.
+                p_err = (wa - wb).abs().mean(dim=1, keepdim=True) * (1.0 / 255.0)
+                p_err = F.avg_pool2d(p_err, kernel_size=7, stride=1, padding=3)
+                disagree = ((p_err - 0.085) * (1.0 / 0.155)).clamp_(0.0, 1.0)
+                u_t = max(0.0, min(1.0, (float(alpha) - 0.36) / 0.28))
+                w_near = u_t * u_t * (3.0 - 2.0 * u_t)
+                w_b = w_b * (1.0 - 0.85 * disagree) + w_near * (0.85 * disagree)
+                out = wa + (wb - wa) * w_b
             else:
                 out = wa * (1.0 - alpha) + wb * alpha
             return out.clamp_(0.0, 255.0).add_(0.5).clamp_(0.0, 255.0).to(torch.uint8).squeeze(0).permute(1, 2, 0).cpu().numpy()
@@ -9773,8 +9784,8 @@ def flow_interp(a, b, alpha, holder):
     h, w = a.shape[:2]
     if holder.get("flow") is None:
         if _DIS is None:
-            _DIS = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
-        sc = 0.35 if w > 1300 else (0.5 if w > 700 else 1.0)
+            _DIS = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        sc = 0.5 if w > 1300 else (0.75 if w > 700 else 1.0)
         ga = cv2.cvtColor(cv2.resize(a, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
         gb = cv2.cvtColor(cv2.resize(b, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
         fab = _DIS.calc(ga, gb, None)
@@ -10340,8 +10351,12 @@ def flow_interp2(a, b, alpha, holder):
     h, w = a.shape[:2]
     if holder.get("flow2") is None:
         if _DIS2 is None:
-            _DIS2 = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
-        sc = 0.5 if w > 1300 else (0.75 if w > 700 else 1.0)
+            _DIS2 = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+            try:
+                _DIS2.setVariationalRefinementIterations(5)
+            except Exception:
+                pass
+        sc = 0.65 if w > 1300 else (0.8 if w > 700 else 1.0)
         ga = cv2.cvtColor(cv2.resize(a, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
         gb = cv2.cvtColor(cv2.resize(b, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
         f01 = _DIS2.calc(ga, gb, None)
@@ -10378,7 +10393,14 @@ def flow_interp2(a, b, alpha, holder):
     vb = cv2.remap(v1, gx + ft1[..., 0], gy + ft1[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     wa_ = (1 - t) * (va + 0.08)
     wb_ = t * (vb + 0.08)
-    w_b = (wb_ / (wa_ + wb_))[..., None]
+    w_b = wb_ / (wa_ + wb_)
+    # Photometric consistency disocclusion gate (exact parity with CUDA path)
+    p_err = np.abs(wa.astype(np.float32) - wb.astype(np.float32)).mean(axis=2) * (1.0 / 255.0)
+    p_err = cv2.boxFilter(p_err, cv2.CV_32F, (7, 7), borderType=cv2.BORDER_REPLICATE)
+    disagree = np.clip((p_err - 0.085) * (1.0 / 0.155), 0.0, 1.0)
+    u_t = max(0.0, min(1.0, (t - 0.36) / 0.28))
+    w_near = u_t * u_t * (3.0 - 2.0 * u_t)
+    w_b = (w_b * (1.0 - 0.85 * disagree) + w_near * (0.85 * disagree))[..., None]
     out = wa + (wb.astype(np.float32) - wa) * w_b
     return np.clip(out, 0, 255).astype(np.uint8)
 
@@ -10458,10 +10480,10 @@ class ShotReader:
             x = max(0.0, tau * dfps)
             k0 = min(len(fr_) - 1, int(x))
             a = x - k0
-            if a < 0.1 or k0 + 1 >= len(fr_):
+            if a < 0.01 or k0 + 1 >= len(fr_):
                 self.sample_time = k0 / dfps
                 return fr_[k0]
-            if a > 0.9:
+            if a > 0.99:
                 self.sample_time = (k0 + 1) / dfps
                 return fr_[k0 + 1]
             self.sample_time = (k0 + a) / dfps
@@ -10489,10 +10511,10 @@ class ShotReader:
             for f_ in fs:
                 acc += f_
             return (acc / len(fs)).astype(np.uint8)
-        if not smooth or a < 0.06:
+        if not smooth or a < 0.005:
             return f0
         f1 = self.frame(k0 + 1)
-        if f1 is None or f1 is f0 or a > 0.94:
+        if f1 is None or f1 is f0 or a > 0.995:
             if f1 is not None and a > 0.5:
                 self.sample_time = self.last_frame_index / self.fps
                 return f1
@@ -12355,7 +12377,14 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                 continue
             target_pixels=_factual_anchor_reader_pixels(srcs[p["src"]],factual_target,dw,dh) if factual and factual_target.get("source")==p["src"] else None
             reader = ShotReader(srcs[p["src"]], dw, dh, p["s"], float(tau[-1]) + 0.2, sfps)
-            reader.hq = p.get("speed", 1.0) < 0.8 or bool(p.get("ramp"))
+            _sc_name = str(p.get("speed_curve") or "").lower().strip()
+            _min_vel = float(np.min(vel)) if len(vel) else 1.0
+            reader.hq = (
+                p.get("speed", 1.0) < 0.96
+                or bool(p.get("ramp"))
+                or (_sc_name not in ("", "linear"))
+                or (_min_vel < 0.94)
+            )
             if reader.hq and p["dur"] >= 0.3 and os.environ.get("EDITOR_RIFE", "").lower() not in ("off", "0"):
                 slow_ = min(p.get("speed", 1.0), 0.5 if p.get("ramp") else 1.0)
                 fac_ = int(clamp(math.ceil(FPS / sfps / max(0.2, slow_)), 2, 8))
@@ -12372,7 +12401,7 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
             echo_hist = []
             for i in range(n):
                 step_src = vel[i] * sfps / FPS                 # source frames per output frame
-                fr = reader.get(float(tau[i]), smooth=step_src < 0.95, blur=step_src if step_src >= 1.5 else 0)
+                fr = reader.get(float(tau[i]), smooth=step_src < 0.98, blur=step_src if step_src >= 1.5 else 0)
                 factual_match=None
                 if factual and reader.sample_time is not None and director.near_anchor_sample(p,float(p["s"])+reader.sample_time,sfps):
                     # Observe the real reader raster BEFORE visual grading or
@@ -12754,7 +12783,10 @@ def _render_once(plan, srcs, infos, wd, audio_name, ass_name, out_path, style, l
                     )
                     tr_prog = 0.0
                     if tr_active:
-                        tr_dur = min(float(p.get("transition_dur") or 0.24), max(0.08, T * 0.42))
+                        _default_tr_dur = (0.15 if tr_kind.startswith("whip")
+                                           else (0.18 if tr_kind.startswith("zoom")
+                                                 else (0.16 if tr_kind == "flash" else 0.22)))
+                        tr_dur = min(float(p.get("transition_dur") or _default_tr_dur), max(0.08, T * 0.34))
                         if t < tr_dur:
                             tr_prog = clamp(t / max(1e-3, tr_dur), 0.0, 1.0)
                         else:
@@ -18073,24 +18105,13 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                         if idx_ > 0:
                             plan[idx_ - 1]["tout"] = None
                     elif tr_in_ in fx_engine.TRANSITION_KINDS and tr_in_ not in ("cut", "hard_cut"):
-                        # Let CUDA fx_engine.blend_transition own the seamless A->B
-                        # incoming transition (avoid double-warping with legacy CPU tin),
-                        # and add a subtle 5-frame matching lead-out on the previous shot
-                        # so motion carries continuously across the cut.
+                        # Let CUDA fx_engine.blend_transition own the ENTIRE seamless A->B
+                        # transition cleanly. Never set legacy prev_p["tout"] ("whip"/"zoom")
+                        # here, because pre-smearing Shot A freezes an already-smeared last_frame
+                        # and causes a double-whip stutter!
                         p_["tin"] = None
                         if idx_ > 0:
-                            prev_p = plan[idx_ - 1]
-                            if not prev_p.get("card") and not prev_p.get("dialogue"):
-                                if tr_in_.startswith("zoom"):
-                                    prev_p["tout"] = "zoom"
-                                    prev_p["tr_out"] = min(0.09, prev_p["dur"] * 0.25)
-                                    prev_p["tz_out"] = 0.38
-                                elif tr_in_.startswith("whip"):
-                                    prev_p["tout"] = "whip"
-                                    prev_p["tr_out"] = min(0.09, prev_p["dur"] * 0.25)
-                                    prev_p["tz_out"] = 0.38
-                                else:
-                                    prev_p["tout"] = None
+                            plan[idx_ - 1]["tout"] = None
                         if tr_in_ == "flash" and not o.get("no_flash"):
                             p_["flash"] = True
                     elif tr_in_ in ("zoom", "slam_zoom"):
@@ -18127,14 +18148,17 @@ def render_candidate(srcs, opts, progress, wd, seed=0, meta_title="", music_path
                         if not p_.get("dialogue") and not p_.get("card") and float(p_.get("dur") or 0) >= 0.35:
                             p_["ramp"] = True
                             if _curve_i in ("velocity_snap", "impact_ramp", "slow_to_burst", "freeze_pop"):
-                                p_["curve_intensity"] = 0.85
+                                _dur_r = float(p_.get("dur") or 0.5)
+                                # Scale velocity contrast smoothly by shot length so short cuts
+                                # stay silky instead of whipsawing 4x -> 0.18x -> 4x in 22 frames.
+                                p_["curve_intensity"] = 0.48 if _dur_r < 0.52 else (0.68 if _dur_r < 0.85 else 0.85)
                                 # Give dynamic velocity ramps enough source span so the fast
                                 # entry/exit burst actually accelerates instead of stretching slow-mo.
                                 _si_r = p_.get("src")
                                 if isinstance(_si_r, int) and 0 <= _si_r < len(ans):
                                     _an_r = ans[_si_r]
                                     _u_r = min(_an_r["dur"], _an_r.get("dead_from", _an_r["dur"]))
-                                    _want_span = float(p_.get("dur") or 0.5) * 1.12
+                                    _want_span = _dur_r * 1.12
                                     if float(p_.get("span") or 0.0) < _want_span and p_["s"] + _want_span < _u_r - 0.08:
                                         if shot_is_clean(_an_r, p_["s"], p_["s"] + _want_span):
                                             p_["span"] = _want_span
@@ -22246,9 +22270,10 @@ def footage_relevance(e, name):
     if not re.search(r"(?i)\b(feat\.?|ft\.?|&| x |vs\.?)\b", name or ""):
         if re.search(r"(?i)(\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s|\bwith\b)", title):
             score-=1.0
-        # Even stronger penalty when another artist precedes our subject (e.g. "Ice Spice, Central Cee")
-        if re.search(r"^\s*[A-Za-z0-9\s.'-]{2,28},\s*" + re.escape(name or ""), title, re.I):
-            score-=1.6
+        # Even stronger penalty when another artist precedes our subject
+        # (e.g. "Ice Spice, Central Cee" or "Lil Loaded ft. NLE Choppa")
+        if re.search(r"^\s*[A-Za-z0-9\s.'-]{2,28}(?:,\s*|\s+(?:feat\.?|ft\.?|x|&|with)\s+)" + re.escape(name or ""), title, re.I):
+            score-=2.2
     # No popularity-derived identity/quality ranking. Prescreen actual visible
     # evidence instead. A matching name/label never proves channel ownership.
     return score,False
@@ -22676,8 +22701,9 @@ def prescreen(cands, name, ref, progress=None, limit=16):
         if re.search(r"(?i)(?:cars|motors|dealership|auto ?sales|car ?sales|showroom)\b", ch):
             presentation -= 0.25
             why.append("dealer channel downranked")
-        if not re.search(r"(?i)\b(feat\.?|ft\.?|&| x |vs\.?)\b", name or "") and re.search(r"^\s*[A-Za-z0-9\s.'-]{2,28},\s*" + re.escape(name or ""), title, re.I):
-            presentation -= 0.25
+        if not re.search(r"(?i)\b(feat\.?|ft\.?|&| x |vs\.?)\b", name or "") and re.search(
+                r"^\s*[A-Za-z0-9\s.'-]{2,28}(?:,\s*|\s+(?:feat\.?|ft\.?|x|&|with)\s+)" + re.escape(name or ""), title, re.I):
+            presentation -= 0.30
             why.append("co-star lead downranked")
         # Visual identity is advisory until actual downloaded frames are checked.
         from studio import preview_evidence as pv

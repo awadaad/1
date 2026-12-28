@@ -83,6 +83,21 @@ class PilotTests(unittest.TestCase):
             pilot.run(self.home,pilot.HERE,self.data)
         self.install.assert_not_called()
 
+    def test_use_vision_discovers_persistent_data_vision_pack(self):
+        import os
+        empty_zip = self.home / 'fresh-zip-extract'
+        empty_zip.mkdir()
+        src_vision = pilot.HERE / 'Vision'
+        if not src_vision.exists():
+            self.skipTest('Local Vision pack absent on this runner')
+        import shutil
+        dst_vision = self.data / 'Vision'
+        shutil.copytree(src_vision, dst_vision)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('EDITOR_VISION_PACK', None)
+            self.assertTrue(pilot.use_vision(empty_zip, self.data))
+            self.assertEqual(Path(os.environ['EDITOR_VISION_PACK']), dst_vision.resolve())
+
 class OfflineBenchmarkTests(unittest.TestCase):
     def test_windows_popen_supplies_explicit_resolved_executable(self):
         class Base:

@@ -47,6 +47,10 @@ class AcquisitionPlanTests(unittest.TestCase):
         self.assertFalse(e.footage_relevance({'title':'Ava Star interview','channel':'AvaStarOfficial','views':99999999},'Ava Star')[1])
         self.assertLessEqual(e.footage_relevance({'title':'Other athlete highlights | Ava Star','channel':'fan','views':999999999},'Ava Star')[0],0)
         self.assertGreater(e.footage_relevance({'title':'Live on stage','channel':'AvaStarTopic'},'Ava Star')[0],0)
+        self.assertGreater(
+            e.footage_relevance({'title':'Ava Star - Anthem (Official Music Video)','channel':'Ava Star'},'Ava Star')[0],
+            e.footage_relevance({'title':'Other Artist ft. Ava Star - Collab (Official Music Video)','channel':'Other Artist'},'Ava Star')[0] + 2.0,
+        )
         mocked=mock.Mock();mocked.json.return_value={'type':'standard','title':'Ava Étoile','wikibase_item':'Q123','description':'Association football player and coach'}
         with mock.patch('requests.get',return_value=mocked) as req:
             context=e.acquisition_subject_context('Ava Star')

@@ -403,9 +403,9 @@ def apply_camera_fx(
         if blur_len >= 3:
             cur = proc.directional_blur(cur, whip_ang, blur_len)
 
-    # Radial zoom blur on drop hits
+    # Radial zoom blur on drop hits (16-tap silky optic taper)
     if eff_radial >= 1e-3:
-        cur = proc.radial_zoom_blur(cur, min(0.35, eff_radial), center=center, samples=7)
+        cur = proc.radial_zoom_blur(cur, min(0.35, eff_radial), center=center, samples=16)
 
     # Subtle edge-weighted RGB chromatic aberration scaled by impact
     if eff_chroma >= 1e-4:
@@ -753,87 +753,100 @@ def blend_transition(
         direction = k.split("_", 1)[1]
         angle_deg, sx, sy = _WHIP_ANGLES[direction]
         u, vel = _whip_ease(p)
-        # Composite sliding A out and B in seamlessly along the whip axis
-        if direction in ("left", "right"):
-            shift = int(round(u * w))
-            canvas = np.empty_like(a)
-            if direction == "left":
-                # A moves left, B enters from right
-                split = max(0, min(w, w - shift))
-                if split > 0:
-                    canvas[:, :split] = a[:, w - split:]
-                if split < w:
-                    canvas[:, split:] = b[:, :w - split]
-            else:
-                # A moves right, B enters from left
-                split = max(0, min(w, shift))
-                if split > 0:
-                    canvas[:, :split] = b[:, w - split:]
-                if split < w:
-                    canvas[:, split:] = a[:, :w - split]
-        else:
-            shift = int(round(u * h))
-            canvas = np.empty_like(a)
-            if direction == "up":
-                split = max(0, min(h, h - shift))
-                if split > 0:
-                    canvas[:split, :] = a[h - split:, :]
-                if split < h:
-                    canvas[split:, :] = b[:h - split, :]
-            else:
-                split = max(0, min(h, shift))
-                if split > 0:
-                    canvas[:split, :] = b[h - split:, :]
-                if split < h:
-                    canvas[split:, :] = a[:h - split, :]
+        # Seamless sub-pixel AE whip-pan: slide A out & B in continuously with a wide
+        # cubic-Hermite feathered blend across the moving boundary + full directional
+        # motion-blur streak (ZERO hard vertical box seam or reflected border bar!).
+        is_horiz = direction in ("left", "right")
+        axis_dim = w if is_horiz else h
+        feather = max(3.0, axis_dim * 0.24 * vel)
+        if direction == "left":
+            Ma = np.array([[1.0, 0.0, -u * w], [0.0, 1.0, 0.0]], dtype=np.float32)
+            Mb = np.array([[1.0, 0.0, (1.0 - u) * w], [0.0, 1.0, 0.0]], dtype=np.float32)
+            split_pos = (1.0 - u) * (w + 2.0 * feather) - feather
+            coords = np.arange(w, dtype=np.float32)
+            t_mask = np.clip((coords - split_pos) / feather * 0.5 + 0.5, 0.0, 1.0)
+            m1d = (t_mask * t_mask * (3.0 - 2.0 * t_mask)).astype(np.float32)
+        elif direction == "right":
+            Ma = np.array([[1.0, 0.0, u * w], [0.0, 1.0, 0.0]], dtype=np.float32)
+            Mb = np.array([[1.0, 0.0, -(1.0 - u) * w], [0.0, 1.0, 0.0]], dtype=np.float32)
+            split_pos = u * (w + 2.0 * feather) - feather
+            coords = np.arange(w, dtype=np.float32)
+            t_mask = np.clip((split_pos - coords) / feather * 0.5 + 0.5, 0.0, 1.0)
+            m1d = (t_mask * t_mask * (3.0 - 2.0 * t_mask)).astype(np.float32)
+        elif direction == "up":
+            Ma = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, -u * h]], dtype=np.float32)
+            Mb = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, (1.0 - u) * h]], dtype=np.float32)
+            split_pos = (1.0 - u) * (h + 2.0 * feather) - feather
+            coords = np.arange(h, dtype=np.float32)
+            t_mask = np.clip((coords - split_pos) / feather * 0.5 + 0.5, 0.0, 1.0)
+            m1d = (t_mask * t_mask * (3.0 - 2.0 * t_mask)).astype(np.float32)
+        else:  # down
+            Ma = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, u * h]], dtype=np.float32)
+            Mb = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, -(1.0 - u) * h]], dtype=np.float32)
+            split_pos = u * (h + 2.0 * feather) - feather
+            coords = np.arange(h, dtype=np.float32)
+            t_mask = np.clip((split_pos - coords) / feather * 0.5 + 0.5, 0.0, 1.0)
+            m1d = (t_mask * t_mask * (3.0 - 2.0 * t_mask)).astype(np.float32)
 
-        # Apply real directional motion blur peaking right at the seam midpoint
-        axis_dim = w if direction in ("left", "right") else h
-        blur_len = int(round(axis_dim * 0.085 * vel * s))
+        blur_len = int(round(axis_dim * 0.11 * vel * s))
         use_gpu_chain = proc.is_cuda
-        cur = proc.to_tensor(canvas) if use_gpu_chain else canvas
+        if use_gpu_chain:
+            ta = proc.warp_affine(proc.to_tensor(a), Ma, (w, h), border="reflect")
+            tb = proc.warp_affine(proc.to_tensor(b), Mb, (w, h), border="reflect")
+            mt = proc._torch.from_numpy(m1d).to(device=ta.device, dtype=ta.dtype)
+            mt = mt.view(1, 1, 1, w) if is_horiz else mt.view(1, 1, h, 1)
+            cur = ta * (1.0 - mt) + tb * mt
+            if blur_len >= 3:
+                cur = proc.directional_blur(cur, angle_deg, blur_len)
+            if vel * s > 0.35:
+                cur = proc.chromatic_aberration(cur, min(0.007, 0.0045 * vel * s))
+            return proc.from_tensor(cur, single=True)
+        wa = proc.warp_affine(a, Ma, (w, h), border="reflect")
+        wb = proc.warp_affine(b, Mb, (w, h), border="reflect")
+        m_np = m1d.reshape(1, w, 1) if is_horiz else m1d.reshape(h, 1, 1)
+        cur = np.clip(np.rint(wa.astype(np.float32) * (1.0 - m_np) + wb.astype(np.float32) * m_np), 0, 255).astype(np.uint8)
         if blur_len >= 3:
             cur = proc.directional_blur(cur, angle_deg, blur_len)
         if vel * s > 0.35:
-            cur = proc.chromatic_aberration(cur, min(0.009, 0.006 * vel * s))
-        return proc.from_tensor(cur, single=True) if use_gpu_chain else cur
+            cur = proc.chromatic_aberration(cur, min(0.007, 0.0045 * vel * s))
+        return cur
 
     if k in ("zoom_in", "zoom_out"):
         u, vel = _whip_ease(p)
-        # Crossfade concentrated smoothly around the midpoint while motion carries across
-        mix = float(max(0.0, min(1.0, (p - 0.22) / 0.52)))
+        # Smooth crossfade concentrated around peak optical blur midpoint
+        mix = float(max(0.0, min(1.0, (p - 0.24) / 0.48)))
         mix = mix * mix * (3.0 - 2.0 * mix)
         cx_px, cy_px = (w - 1) * 0.5, (h - 1) * 0.5
         if k == "zoom_in":
-            # Outgoing A accelerates forward (1.0 -> 1.92), incoming B settles forward (0.62 -> 1.0)
-            za = 1.0 + 0.92 * s * (p ** 1.75)
-            zb = max(0.60, 1.0 - 0.38 * s * ((1.0 - p) ** 1.75))
+            # Outgoing A rushes cleanly inward (1.0 -> 1.75); incoming B settles smoothly
+            # forward with tiny (<4%) overscan masked strictly inside peak radial blur
+            # (eliminates ugly wide reflect-mirrored border frames!).
+            za = 1.0 + 0.75 * s * (u ** 1.40)
+            zb = max(0.86, 1.0 - 0.16 * s * ((1.0 - u) ** 1.85))
         else:
-            # Outgoing A pulls back (1.0 -> 0.62), incoming B pulls back from tight (1.92 -> 1.0)
-            za = max(0.60, 1.0 - 0.38 * s * (p ** 1.75))
-            zb = 1.0 + 0.92 * s * ((1.0 - p) ** 1.75)
+            za = max(0.86, 1.0 - 0.16 * s * (u ** 1.85))
+            zb = 1.0 + 0.75 * s * ((1.0 - u) ** 1.40)
 
         Ma = np.array([[za, 0.0, cx_px * (1.0 - za)], [0.0, za, cy_px * (1.0 - za)]], dtype=np.float32)
         Mb = np.array([[zb, 0.0, cx_px * (1.0 - zb)], [0.0, zb, cy_px * (1.0 - zb)]], dtype=np.float32)
+        rad = min(0.24, 0.18 * vel * s)
         use_gpu_chain = proc.is_cuda
         if use_gpu_chain:
             ta = proc.warp_affine(proc.to_tensor(a), Ma, (w, h), border="reflect")
             tb = proc.warp_affine(proc.to_tensor(b), Mb, (w, h), border="reflect")
             cur = proc.blend(ta, tb, mix)
-            rad = min(0.30, 0.22 * vel * s)
-            if rad >= 0.008:
-                cur = proc.radial_zoom_blur(cur, rad, samples=7)
+            if rad >= 0.006:
+                cur = proc.radial_zoom_blur(cur, rad, samples=18)
             if vel * s > 0.42:
-                cur = proc.chromatic_aberration(cur, min(0.007, 0.0045 * vel * s))
+                cur = proc.chromatic_aberration(cur, min(0.006, 0.0038 * vel * s))
             return proc.from_tensor(cur, single=True)
         wa = proc.warp_affine(a, Ma, (w, h), border="reflect")
         wb = proc.warp_affine(b, Mb, (w, h), border="reflect")
         cur = proc.blend(wa, wb, mix)
-        rad = min(0.30, 0.22 * vel * s)
-        if rad >= 0.008:
-            cur = proc.radial_zoom_blur(cur, rad, samples=7)
+        if rad >= 0.006:
+            cur = proc.radial_zoom_blur(cur, rad, samples=18)
         if vel * s > 0.42:
-            cur = proc.chromatic_aberration(cur, min(0.007, 0.0045 * vel * s))
+            cur = proc.chromatic_aberration(cur, min(0.006, 0.0038 * vel * s))
         return cur
 
     return b.copy()
@@ -1210,7 +1223,8 @@ def process_frame_chain(
         shift_y = dy_n * h * (1.0 if shake_strength > 1e-4 else 0.0)
         rot_eff = rot_deg * (1.0 if shake_strength > 1e-4 else 0.0)
         if whip_dir in _WHIP_ANGLES and whip_amount > 1e-4:
-            ang_rad = math.radians(_WHIP_ANGLES[whip_dir])
+            whip_ang_deg = _WHIP_ANGLES[whip_dir][0]
+            ang_rad = math.radians(whip_ang_deg)
             shift_x += math.cos(ang_rad) * whip_amount * w * 0.28
             shift_y += math.sin(ang_rad) * whip_amount * h * 0.28
         if abs(eff_zoom - 1.0) > 1e-3 or abs(shift_x) > 0.25 or abs(shift_y) > 0.25 or abs(rot_eff) > 0.05:
@@ -1222,10 +1236,10 @@ def process_frame_chain(
             t_cur = proc.warp_affine(t_cur, mat, (w, h))
         if whip_dir in _WHIP_ANGLES and whip_amount > 0.02:
             blur_len = int(round(max(3.0, whip_amount * max(h, w) * 0.045)))
-            t_cur = proc.directional_blur(t_cur, _WHIP_ANGLES[whip_dir], blur_len)
-        eff_radial = radial_blur + (0.045 * max(0.0, velocity - 1.35)) + (0.05 * imp_env * impact_strength)
-        if eff_radial > 0.004:
-            t_cur = proc.radial_zoom_blur(t_cur, min(0.28, eff_radial), center=center, samples=5)
+            t_cur = proc.directional_blur(t_cur, _WHIP_ANGLES[whip_dir][0], blur_len)
+        eff_radial = radial_blur + (0.022 * max(0.0, velocity - 1.45)) + (0.045 * imp_env * impact_strength)
+        if eff_radial > 0.005:
+            t_cur = proc.radial_zoom_blur(t_cur, min(0.24, eff_radial), center=center, samples=16)
         eff_chroma = chroma_strength * max(0.35, imp_env if beats else 1.0)
         if eff_chroma > 0.001:
             t_cur = proc.chromatic_aberration(t_cur, min(0.025, eff_chroma), center=center)
